@@ -1,81 +1,91 @@
 function [T, audit] = s01_import_audit(cfg)
-% S01_IMPORT_AUDIT  Stage 1: load raw sheet, audit structure, build time axis.
-%
-% INPUT
-%   cfg  - struct from config()
-% OUTPUT
-%   T      - table with variables cfg.colNames plus a 'time' datetime column
-%   audit  - struct with audit findings (report fields, no data deleted here)
-%
-% RULES
-%   * No data rows are removed in this stage; only diagnostics.
-%   * If the sheet has no time column, time is synthesised at cfg.dt
-%     seconds, but ONLY when no gaps in the sample index are detected.
-%   * Column count and names are verified against cfg.
+% S01_IMPORT_AUDIT Import raw measurements and preserve source row indices.
 
-rng(cfg.randomSeed);  % reproducibility of any stochastic helper
+rng(cfg.randomSeed);
 
-%% Load
+%% Load source data
 fpath = fullfile(cfg.dataDir, cfg.dataFile);
 if ~isfile(fpath)
     error('s01:fileNotFound', 'Input file not found: %s', fpath);
 end
+
 raw = readmatrix(fpath, 'Sheet', cfg.sheetName);
+if isempty(raw) || ~isnumeric(raw)
+    error('s01:emptyInput', 'The input sheet contains no numeric data.');
+end
+
+[nRowsRaw, nColsRaw] = size(raw);
 audit.file = fpath;
+audit.nRowsRaw = nRowsRaw;
+audit.nColsRaw = nColsRaw;
 
-% Basic shape checks
-[nRows, nCols] = size(raw);
-audit.nRowsRaw = nRows;
-audit.nColsRaw = nCols;
-
-if nCols ~= cfg.nCols
-    warning('s01:colCount', ...
-        'Expected %d columns, found %d. Check cfg.colNames.', cfg.nCols, nCols);
+if nColsRaw < cfg.nCols
+    error('s01:colCount', ...
+        'Expected at least %d columns, found %d.', cfg.nCols, nColsRaw);
+elseif nColsRaw > cfg.nCols
+    warning('s01:extraColumns', ...
+        'Found %d columns; only the first %d configured signal columns are used.', ...
+        nColsRaw, cfg.nCols);
+    raw = raw(:, 1:cfg.nCols);
 end
 
-% Drop fully-empty trailing rows (common Excel artifact)
+%% Remove trailing empty spreadsheet rows only
 emptyRows = all(isnan(raw), 2);
-raw(emptyRows, :) = [];
-audit.nEmptyRowsDropped = nnz(emptyRows);
-
-%% Time axis
-% Heuristic: a leading column of steadily increasing integers or datetimes
-% would be recognised as time. The provided sheet has NO time column, so
-% we synthesise one under the no-gap condition.
-idx = (1:size(raw,1)).';
-audit.gapsInIndex = any(diff(idx) ~= 1);   % trivially true for a vector
-
-if audit.gapsInIndex
-    error('s01:gaps', 'Missing sample intervals detected; refusing to synthesise time.');
+lastDataRow = find(~emptyRows, 1, 'last');
+if isempty(lastDataRow)
+    error('s01:noData', 'No non-empty numeric rows were found.');
 end
 
-dt = seconds(cfg.dt);
-t0 = datetime(2024,1,1,0,0,0);   % arbitrary epoch; only relative time matters
-time = t0 + dt * (idx - 1);
+audit.nEmptyRowsDropped = size(raw, 1) - lastDataRow;
+raw = raw(1:lastDataRow, :);
+
+%% Apply configurable starting sample
+if ~isscalar(cfg.startSample) || ~isfinite(cfg.startSample) || ...
+        cfg.startSample < 1 || cfg.startSample ~= floor(cfg.startSample)
+    error('s01:badStartSample', 'cfg.startSample must be a positive integer.');
+end
+if cfg.startSample > size(raw, 1)
+    error('s01:startOutOfRange', ...
+        'cfg.startSample=%d exceeds the available data rows (%d).', ...
+        cfg.startSample, size(raw, 1));
+end
+
+sampleIndex = (cfg.startSample:size(raw, 1)).';
+raw = raw(cfg.startSample:end, :);
+
+%% Build relative time axis
+% The workbook has no timestamp column; elapsed time is reconstructed from row order.
+time = seconds(cfg.dt .* (sampleIndex - cfg.startSample));
+
+audit.startSample = cfg.startSample;
+audit.nRowsUsed = size(raw, 1);
 audit.timeSynthesised = true;
-audit.dtNominal_sec   = cfg.dt;
-audit.duration_min    = minutes(time(end) - time(1));
+audit.timeSource = 'elapsed time from first retained sample';
+audit.sampleInterval_sec = cfg.dt;
+audit.realTimestampsAvailable = false;
+audit.duration_min = minutes(time(end) - time(1));
 
 %% Assemble table
-T = array2table(raw(:, 1:numel(cfg.colNames)), 'VariableNames', cfg.colNames);
+T = array2table(raw, 'VariableNames', cfg.colNames);
+T.sampleIndex = sampleIndex;
 T.time = time;
 
-%% Missing-value scan
-audit.missingPerCol = sum(ismissing(T{:, cfg.colNames}), 1);
-audit.missingTotal  = sum(audit.missingPerCol);
+%% Missing-value audit
+missingPerCol = sum(ismissing(T{:, cfg.colNames}), 1);
+audit.missingPerCol = missingPerCol;
+audit.missingTotal = sum(missingPerCol);
+audit.emptyRowsInsideRange = nnz(all(isnan(raw), 2));
 
-%% Duplicate-time check (guards against a future real time column)
-if numel(unique(T.time)) ~= height(T)
-    warning('s01:dupTime', 'Duplicate timestamps found.');
-    audit.duplicateTimes = true;
-else
-    audit.duplicateTimes = false;
+audit.duplicateTimesChecked = false; % No source timestamps are available.
+
+%% Save stage output
+if ~isfolder(cfg.resultsDir)
+    mkdir(cfg.resultsDir);
 end
-
-%% Save
-if ~isfolder('results'), mkdir('results'); end
 cacheVersion = cfg.cacheVersion;
-save('results/stage_01.mat', 'T', 'audit', 'cacheVersion');
-fprintf('Stage 1 done: %d rows, %d cols, missing=%d, duration=%.1f min\n', ...
-    height(T), width(T)-1, audit.missingTotal, audit.duration_min);
+save(fullfile(cfg.resultsDir, 'stage_01.mat'), ...
+    'T', 'audit', 'cacheVersion');
+
+fprintf('Stage 1: %d rows retained from source sample %d; missing values: %d.\n', ...
+    height(T), cfg.startSample, audit.missingTotal);
 end

@@ -1,68 +1,138 @@
-function fin = s12_final_test(model, thr, cfg)
-% S12_FINAL_TEST  Этап 12: итоговый тест ЗАМОРОЖЕННОЙ модели на test.
-% Модель не переобучается и пороги не пересчитываются - только применение.
 
-cfg.persist.win      = getCfg(cfg, 'persist.win', 5);
-cfg.persist.minHit   = getCfg(cfg, 'persist.minHit', 3);
-cfg.persist.cooldown = getCfg(cfg, 'persist.cooldown', 4);
+function fin = s12_final_test(model, thr, cfg, split)
+% S12_FINAL_TEST Evaluate the frozen PCA model on independent test observations.
 
-exc = model.statTest.T2 > thr.T2 | model.statTest.Q > thr.Q;
-[alarm, events] = persistenceRule(exc, cfg);
-
-nTest = numel(model.statTest.T2);
-hours = nTest * cfg.winMinutes / 60;   % 1 окно = winMinutes минут
-
-%% --- Метрики ---
-fin.nTest          = nTest;
-fin.hours          = hours;
-fin.fracExcT2      = mean(model.statTest.T2 > thr.T2);
-fin.fracExcQ       = mean(model.statTest.Q  > thr.Q);
-fin.nAlarms        = nnz(alarm);
-fin.alarmsPerHour  = fin.nAlarms / hours;
-fin.events         = events;
-fin.thr            = thr;
-fin.modelK         = model.k;
-fin.disclaimer     = thr.disclaimer;
-
-%% --- Таблица событий (пиковые значения внутри окна события) ---
-if isempty(events)
-    Tevt = table([], [], [], [], [], 'VariableNames', ...
-        {'startWin','endWin','durMin','T2max','Qmax'});
-else
-    s = [events.start]';  e = [events.end]';
-    T2m = arrayfun(@(a,b) max(model.statTest.T2(a:b), [], 'omitnan'), s, e);
-    Qm  = arrayfun(@(a,b) max(model.statTest.Q(a:b),  [], 'omitnan'), s, e);
-    Tevt = table(s, e, (e-s+1)*cfg.winMinutes, T2m(:), Qm(:), 'VariableNames', ...
-        {'startWin','endWin','durMin','T2max','Qmax'});
+if ~isfolder(cfg.resultsDir)
+    mkdir(cfg.resultsDir);
 end
+
+validStats = isfinite(model.statTest.T2) & isfinite(model.statTest.Q);
+validPositions = find(validStats);
+
+T2test = model.statTest.T2(validStats);
+Qtest = model.statTest.Q(validStats);
+idxTest = split.idxTest(validStats);
+
+exc = T2test > thr.T2 | Qtest > thr.Q;
+[alarm, events] = persistenceRule(exc, cfg, idxTest);
+
+nTest = numel(T2test);
+
+if nTest == 0
+    error('s12:NoValidTestRows', ...
+        'No complete PCA statistics are available in the test block.');
+end
+
+fin.nTest = nTest;
+fin.nSelectedTest = numel(split.idxTest);
+fin.validSampleHours = nTest * cfg.dt / 3600;
+fin.testBlockHours = split.nTimeTest * cfg.dt / 3600;
+fin.testHours = fin.testBlockHours;
+fin.hours = fin.testBlockHours;
+
+fin.fracExcT2 = mean(T2test > thr.T2);
+fin.fracExcQ = mean(Qtest > thr.Q);
+fin.nAlarms = nnz(alarm);
+fin.alarmsPerHour = fin.nAlarms / max(fin.hours, eps);
+
+fin.events = events;
+fin.thr = thr;
+fin.modelK = model.k;
+fin.disclaimer = thr.disclaimer;
+
+%% Build event table using original workbook sample numbers
+nEvents = numel(events);
+
+startSample = zeros(nEvents, 1);
+endSample = zeros(nEvents, 1);
+elapsedStartMin = zeros(nEvents, 1);
+durMin = zeros(nEvents, 1);
+T2m = zeros(nEvents, 1);
+Qm = zeros(nEvents, 1);
+
+for j = 1:nEvents
+    s = events(j).start;
+    e = events(j).end;
+
+    if s < 1 || e > nTest || s > e
+        error('s12:InvalidEventIndex', ...
+            'Event %d contains invalid observation indices.', j);
+    end
+
+    globalStart = idxTest(s);
+    globalEnd = idxTest(e);
+
+    startSample(j) = cfg.startSample + globalStart - 1;
+    endSample(j) = cfg.startSample + globalEnd - 1;
+
+    elapsedStartMin(j) = (globalStart - 1) * cfg.dt / 60;
+    durMin(j) = (e - s + 1) * cfg.dt / 60;
+
+    T2m(j) = max(T2test(s:e), [], 'omitnan');
+    Qm(j) = max(Qtest(s:e), [], 'omitnan');
+end
+
+Tevt = table( ...
+    startSample, endSample, elapsedStartMin, durMin, T2m, Qm, ...
+    'VariableNames', ...
+    {'startSample', 'endSample', 'elapsedStartMin', ...
+     'durMin', 'T2max', 'Qmax'});
+
 fin.eventsTable = Tevt;
+
 writetable(Tevt, fullfile(cfg.resultsDir, 'events_test.csv'));
 
-fprintf('\n=== Этап 12: итоговый тест (модель заморожена) ===\n');
-fprintf('test: %d окон (%.1f ч). Превышения: T2 %.2f%%, Q %.2f%%\n', ...
-    nTest, hours, 100*fin.fracExcT2, 100*fin.fracExcQ);
-fprintf('Итоговых тревог: %d (%.2f/час). Событий: %d (events_test.csv)\n', ...
+fprintf('\n=== Stage 12: frozen-model test ===\n');
+fprintf('Valid test observations: %d; complete test rows selected: %d.\n', ...
+    nTest, fin.nSelectedTest);
+fprintf('Full test-block time: %.2f h; complete-sample exposure: %.2f h.\n', ...
+    fin.testBlockHours, fin.validSampleHours);
+fprintf('Threshold exceedances: T2 %.2f%%, Q %.2f%%.\n', ...
+    100 * fin.fracExcT2, 100 * fin.fracExcQ);
+fprintf('Persistent alarms: %d (%.2f per elapsed test hour); events: %d.\n', ...
     fin.nAlarms, fin.alarmsPerHour, height(Tevt));
 
-%% --- Фигура: T2 и Q с порогами и тревогами ---
-if ~exist(cfg.resultsDir, 'dir'), mkdir(cfg.resultsDir); end
-fig = figure('Visible','off', 'Color','w');
-tiledlayout(2,1);
-nexttile;
-plot(model.statTest.T2, 'b', 'LineWidth', 0.8); hold on;
-yline(thr.T2, '--r', 'thr_{T2}');
-plot(find(alarm), model.statTest.T2(alarm), 'rv', 'MarkerFaceColor','r');
-title('Test: T^2 (замороженная модель)'); grid on; ylabel('T^2');
+%% Plot test statistics
+fig = figure('Visible', 'off', 'Color', 'w');
+tiledlayout(2, 1);
 
 nexttile;
-plot(model.statTest.Q, 'b', 'LineWidth', 0.8); hold on;
+plot(model.statTest.T2, 'b', 'LineWidth', 0.8);
+hold on;
+yline(thr.T2, '--r', 'thr_{T2}');
+
+alarmPlotPositions = validPositions(alarm);
+
+plot(alarmPlotPositions, model.statTest.T2(alarmPlotPositions), ...
+    'rv', 'MarkerFaceColor', 'r');
+
+title('Test: Hotelling T^2');
+ylabel('T^2');
+grid on;
+
+nexttile;
+plot(model.statTest.Q, 'b', 'LineWidth', 0.8);
+hold on;
 yline(thr.Q, '--r', 'thr_Q');
-plot(find(alarm), model.statTest.Q(alarm), 'rv', 'MarkerFaceColor','r');
-title('Test: Q (SPE)'); grid on; xlabel('Окно'); ylabel('Q');
-exportgraphics(fig, fullfile(cfg.resultsDir, 'fig12_final_test.png'), 'Resolution', 150);
+
+plot(alarmPlotPositions, model.statTest.Q(alarmPlotPositions), ...
+    'rv', 'MarkerFaceColor', 'r');
+
+title('Test: residual Q (SPE)');
+xlabel('Complete test observation index');
+ylabel('Q');
+grid on;
+
+exportgraphics(fig, ...
+    fullfile(cfg.resultsDir, 'fig12_final_test.png'), ...
+    'Resolution', 150);
+
 savefig(fig, fullfile(cfg.resultsDir, 'fig12_final_test.fig'));
 close(fig);
 
-S.fin = fin;  S.cacheVersion = cfg.cacheVersion;
+S.fin = fin;
+S.cacheVersion = cfg.cacheVersion;
+
 save(fullfile(cfg.resultsDir, 'stage_12.mat'), '-struct', 'S');
+
 end

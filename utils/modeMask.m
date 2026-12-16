@@ -1,120 +1,99 @@
 function [mask, segInfo] = modeMask(Tm, cfg)
-% MODEMASK  Формирование маски устойчивого режима работы установки.
-%
-% Вход:
-%   Tm  - таблица минутных окон (выход Этапа 3), столбцы именованы cfg.colNames
-%   cfg - структура конфигурации (нужны cfg.levelCols, cfg.pressureCols,
-%         cfg.mode.levelMin, cfg.mode.percentiles, cfg.mode.pBase, cfg.mode.Lmin)
-%
-% Выход:
-%   mask    - логический вектор длины height(Tm); true = окно в устойчивом режиме
-%   segInfo - структура с индексами самого длинного непрерывного сегмента,
-%             длиной сегмента, долей покрытия и использованными порогами
-%
-% Логика:
-%   1) Правила режима:
-%      - давления: значение внутри [P10, P90];
-%      - уровни:    значение внутри [P10, P90] И не ниже cfg.mode.levelMin.
-%   2) Пороги P10/P90 оцениваются ТОЛЬКО на базовом окне —
-%      первые cfg.mode.pBase (60%) валидных строк. Это защита от
-%      data leakage: если считать перцентили по всему ряду, реальная
-%      аномалия в конце ряда "растянет" границы и останется незамеченной.
-%   3) Из всей маски выбирается самый длинный связный (без разрывов)
-%      сегмент длиной >= cfg.mode.Lmin.
+% MODEMASK Identify stable operating observations using training-period limits.
 
-%% --- 0. Проверки входа ---
 if ~istable(Tm)
-    error('modeMask:BadInput', 'Tm должен быть таблицей (table).');
+    error('modeMask:BadInput', 'Tm must be a table.');
 end
-sigNames = cfg.colNames;   % имена сигналов в Tm
+
 n = height(Tm);
+sigNames = cfg.colNames;
+lvlIdx = cfg.levelCols;
+presIdx = cfg.pressureCols;
+ruleIdx = [lvlIdx presIdx];
 
-lvlIdx  = cfg.levelCols;      % индексы столбцов уровней
-presIdx = cfg.pressureCols;   % индексы столбцов давлений
-ruleIdx = [lvlIdx presIdx];   % все столбцы, участвующие в правилах режима
-
-%% --- 1. Валидные строки (без NaN в правилах) ---
 Xrule = Tm{:, sigNames(ruleIdx)};
-valid = all(~isnan(Xrule), 2);
+valid = all(isfinite(Xrule), 2);
 nValid = nnz(valid);
 if nValid < 10
-    error('modeMask:TooFewValid', ...
-        'Слишком мало валидных окон (%d) для оценки режима.', nValid);
+    error('modeMask:TooFewValid', 'Too few valid observations to identify the operating mode.');
 end
 
-%% --- 2. Базовое окно (без утечки данных) ---
-% Берем ХРОНОЛОГИЧЕСКИ ПЕРВЫЕ cfg.mode.pBase доли валидных строк.
-baseN   = max(10, ceil(cfg.mode.pBase * nValid));
-baseIdx = find(valid);
-baseIdx = baseIdx(1:baseN);   % индексы базового/обучающего окна
+%% Estimate limits from the first chronological training block only
+baseEnd = floor(cfg.mode.pBase * n);
+baseIdx = find(valid(1:baseEnd));
+if numel(baseIdx) < 10
+    error('modeMask:TooFewBaseline', ...
+        'Only %d valid baseline observations are available in the first %.1f%% of the record.', ...
+        numel(baseIdx), 100 * cfg.mode.pBase);
+end
 
-%% --- 3. Оценка порогов [P10, P90] на базовом окне ---
-Xbase = Tm{baseIdx, sigNames(ruleIdx)};
+Xbase = Xrule(baseIdx, :);
 pLo = cfg.mode.percentiles(1);
 pHi = cfg.mode.percentiles(2);
-thrP10 = prctile(Xbase, pLo, 1);   % 1 x numel(ruleIdx)
+thrP10 = prctile(Xbase, pLo, 1);
 thrP90 = prctile(Xbase, pHi, 1);
 
-% Индексы внутри Xrule: уровни идут первыми, давления — после
-Xlvl  = Xrule(:, 1:numel(lvlIdx));
-Xpres = Xrule(:, numel(lvlIdx)+1:end);
+%% Apply the fixed training limits to the complete time series
+nLevels = numel(lvlIdx);
+Xlvl = Xrule(:, 1:nLevels);
+Xpres = Xrule(:, nLevels + 1:end);
 
-%% --- 4. Маска режима ---
-maskLvl  = all(Xlvl  >= thrP10(1:numel(lvlIdx)), 2) & ...
-           all(Xlvl  <= thrP90(1:numel(lvlIdx)), 2) & ...
-           all(Xlvl  >= cfg.mode.levelMin, 2);
-maskPres = all(Xpres >= thrP10(numel(lvlIdx)+1:end), 2) & ...
-           all(Xpres <= thrP90(numel(lvlIdx)+1:end), 2);
+maskLvl = all(Xlvl >= thrP10(1:nLevels), 2) & ...
+          all(Xlvl <= thrP90(1:nLevels), 2) & ...
+          all(Xlvl >= cfg.mode.levelMin, 2);
+maskPres = all(Xpres >= thrP10(nLevels + 1:end), 2) & ...
+           all(Xpres <= thrP90(nLevels + 1:end), 2);
 mask = valid & maskLvl & maskPres;
 
-%% --- 5. Замыкание коротких разрывов (между двумя true-пробегами) ---
+%% Close short gaps only when all measurements in the gap are valid
 if cfg.mode.closeGap > 0
     pad = [false; mask; false];
     d = diff(pad);
-    runStart = find(d == 1);        % начала true-пробегов
-    runEnd   = find(d == -1) - 1;   % концы true-пробегов
-    for i = 1:numel(runStart)-1
-        gap = runStart(i+1) - runEnd(i) - 1;
-        if gap <= cfg.mode.closeGap
-            mask(runEnd(i)+1 : runStart(i+1)-1) = true;  % зашить разрыв
+    runStart = find(d == 1);
+    runEnd = find(d == -1) - 1;
+    for i = 1:numel(runStart) - 1
+        gapStart = runEnd(i) + 1;
+        gapEnd = runStart(i + 1) - 1;
+        gapIdx = gapStart:gapEnd;
+        if numel(gapIdx) <= cfg.mode.closeGap && all(valid(gapIdx))
+            mask(gapIdx) = true;
         end
     end
 end
 
-%% --- 6. Поиск самого длинного связного сегмента ---
+%% Summarize the longest continuous stable run for reporting only
 idxOn = find(mask);
 if isempty(idxOn)
-    error('modeMask:EmptyMask', ...
-        'Маска режима пуста: ни одно окно не прошло правила.');
+    error('modeMask:EmptyMask', 'No observations passed the stable-mode criteria.');
 end
-% Границы связных пробегов: разрыв > 1 между соседними индексами
-brk   = find(diff(idxOn) > 1);
-segStarts = [1; brk+1];          % позиции начал пробегов в idxOn
-segEnds   = [brk; numel(idxOn)]; % позиции концов пробегов в idxOn
-segLens   = segEnds - segStarts + 1;
-[lmax, kBest] = max(segLens);
+breaks = find(diff(idxOn) > 1);
+runStarts = [1; breaks + 1];
+runEnds = [breaks; numel(idxOn)];
+runLengths = runEnds - runStarts + 1;
+[maxRunLength, bestRun] = max(runLengths);
 
-if lmax < cfg.mode.Lmin
+idxStart = idxOn(runStarts(bestRun));
+idxEnd = idxOn(runEnds(bestRun));
+if maxRunLength < cfg.mode.Lmin
     warning('modeMask:ShortSegment', ...
-        ['Самый длинный связный сегмент (%d окон) короче Lmin=%d. ', ...
-         'Используется он, но проверьте cfg.mode.* и качество данных.'], ...
-        lmax, cfg.mode.Lmin);
+        'Longest stable run is %d samples; configured minimum is %d samples.', ...
+        maxRunLength, cfg.mode.Lmin);
 end
 
-idxStart = idxOn(segStarts(kBest));
-idxEnd   = idxOn(segEnds(kBest));
+segInfo.mask = mask;
+segInfo.idxStart = idxStart;
+segInfo.idxEnd = idxEnd;
+segInfo.segLen = maxRunLength;
+segInfo.segDuration_min = maxRunLength * cfg.dt / 60;
+segInfo.coverage = nnz(mask) / n;
+segInfo.segShare = maxRunLength / nnz(mask);
+segInfo.thrP10 = thrP10;
+segInfo.thrP90 = thrP90;
+segInfo.ruleIdx = ruleIdx;
+segInfo.baseIdx = baseIdx;
+segInfo.baseEnd = baseEnd;
+segInfo.nValid = nValid;
+segInfo.levelMin = cfg.mode.levelMin;
+segInfo.Lmin = cfg.mode.Lmin;
 
-%% --- 6. Сборка выходной структуры ---
-segInfo.mask         = mask;               % полная маска (все окна)
-segInfo.idxStart     = idxStart;           % глобальный индекс начала
-segInfo.idxEnd       = idxEnd;             % глобальный индекс конца
-segInfo.segLen       = idxEnd - idxStart + 1;
-segInfo.coverage     = nnz(mask) / n;      % доля покрытия маской
-segInfo.segShare     = segInfo.segLen / nnz(mask); % доля главного сегмента
-segInfo.thrP10       = thrP10;
-segInfo.thrP90       = thrP90;
-segInfo.ruleIdx      = ruleIdx;
-segInfo.baseIdx      = baseIdx;            % для аудита (что было базовым окном)
-segInfo.levelMin     = cfg.mode.levelMin;
-segInfo.Lmin         = cfg.mode.Lmin;
 end
