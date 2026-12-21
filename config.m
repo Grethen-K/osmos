@@ -8,7 +8,7 @@ cfg.sheetName   = 1;
 cfg.nCols       = 13;
 cfg.startSample = 450;       % First numeric data row to retain (inclusive)
 
-%% Signal names and groups
+%% Signal names and groups (column A = L_mid, intermediate tank level)
 cfg.colNames = { ...
     'L_mid', ...
     'P1_1','P1_2','P1_3','P1_4','P1_5', ...
@@ -43,19 +43,26 @@ cfg.dtTolerance  = 0.05;     % Reserved for data with real timestamps
 cfg.winLen       = 1;        % Compatibility only; raw samples are retained
 cfg.maxWindows   = inf;      % Compatibility only; no aggregation is performed
 cfg.maxBadFrac   = 0.5;      % Compatibility only; no windows are discarded
-cfg.cacheVersion = 5;        % Increment after changing cached data semantics
+cfg.cacheVersion = 6;        % Bump: three-mode segmentation + per-mode PCA
 
 %% Quality flags
 cfg.flag.kernelConst = 8;
 cfg.flag.spikeK      = 8;
 cfg.flag.stuckEps    = 1e-6;
 
-%% Stable operating mode
-cfg.mode.levelMin    = 10;
-cfg.mode.percentiles = [5 95];
-cfg.mode.pBase       = 0.60; % Must match the first chronological split block
-cfg.mode.Lmin        = ceil(50 * 60 / cfg.dt); % Minimum stable run: 50 minutes
-cfg.mode.closeGap    = 0; % Do not bridge excursions or time gaps
+%% Operating-mode segmentation (3 modes on the L_mid level, column A)
+%   mode ids: 1 = steady, 2 = rise, 3 = fall, 0 = invalid/unknown
+cfg.mode3.levelCol       = 1;                     % L_mid (column A)
+cfg.mode3.names          = {'steady', 'rise', 'fall'};
+cfg.mode3.ids            = [1 2 3];
+cfg.mode3.smoothWin      = 5;                     % median+mean smoothing, samples (75 s)
+cfg.mode3.derivWin       = 13;                    % local-trend window, samples (~3.25 min)
+cfg.mode3.slopeSigmaK    = 3;                     % robust-sigma multiplier for the slope threshold
+cfg.mode3.absSlopeMin    = 0.02;                  % absolute floor, level units per minute
+cfg.mode3.minRun         = ceil(2 * 60 / cfg.dt); % shortest segment kept, samples (2 min)
+cfg.mode3.closeGap       = 2;                     % bridge short gaps inside one mode, samples
+cfg.mode3.levelMin       = [];                    % optional physical floor; [] disables
+cfg.mode3.minModeSamples = 100;                   % skip PCA for a mode with fewer rows
 
 %% Optional pressure-difference features
 cfg.dpOrderConfirmed = false; % Enable only after P&ID confirmation
@@ -64,7 +71,7 @@ cfg.dpOrderConfirmed = false; % Enable only after P&ID confirmation
 cfg.tempCol   = [];
 cfg.alphaCond = 0.02;
 
-%% Chronological split
+%% Chronological split (applied inside the rows of each mode)
 cfg.splitRatio = [0.60 0.20 0.20];
 
 %% Standardization

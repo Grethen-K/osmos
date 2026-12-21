@@ -1,19 +1,17 @@
-function [X_norm, normInfo] = s06_tech_normalization(X_pca, Tm, mask, cfg)
-% S06_TECH_NORMALIZATION  Этап 6: технологическая нормализация.
-% Вход:  X_pca - матрица признаков (Этап 5); Tm - таблица окон;
-%        mask  - маска устойчивого режима; cfg.
-% Выход: X_norm - X_pca с температурно-скомпенсированной проводимостью;
-%        normInfo - структура контроля (применена ли компенсация, корреляции).
+function [X_norm, normInfo] = s06_tech_normalization(X_pca, Tm, idxMode, cfg, modeLabel)
+% S06_TECH_NORMALIZATION  Температурная компенсация проводимости (этап 6).
+%   Вход:  X_pca - признаки текущего режима (Этап 5); Tm - таблица данных;
+%          idxMode - индексы строк Tm текущего режима; cfg; modeLabel.
+%   Выход: X_norm - X_pca со скомпенсированной проводимостью;
+%          normInfo - структура контроля.
 %
-% Температурная компенсация проводимости к 25 C:
-%   kappa25 = kappa / (1 + alpha*(T - 25)),  alpha = 0.02 1/C.
-% Знак формулы корректен: проводимость раствора растет с температурой,
-% поэтому измерение при T > 25 C завышено и делится на множитель > 1.
-%
-% Компенсация выполняется ТОЛЬКО если:
-%   - канал температуры задан в cfg.tempCol и присутствует в данных;
-%   - его дисперсия на маске > 0 (не константа).
-% Иначе этап корректно пропускается с записью в normInfo.
+%   Компенсация выполняется ТОЛЬКО если канал температуры задан в cfg.tempCol,
+%   присутствует в данных и не является константой. Иначе этап корректно
+%   пропускается с записью в normInfo.
+
+if nargin < 5 || isempty(modeLabel)
+    modeLabel = 'mode';
+end
 
 X_norm = X_pca;
 normInfo.applied     = false;
@@ -21,54 +19,55 @@ normInfo.alpha       = cfg.alphaCond;
 normInfo.corrBefore  = NaN;
 normInfo.corrAfter   = NaN;
 normInfo.condCol     = find(cfg.pcaCols == cfg.condCols, 1); % столбец kappa в X_pca
+normInfo.modeLabel   = modeLabel;
 
 %% --- Есть ли температурный канал? ---
 if isempty(cfg.tempCol) || ~ismember(cfg.colNames{cfg.tempCol}, Tm.Properties.VariableNames)
     normInfo.skipReason = 'Температурный канал отсутствует в cfg/data';
     warning('s06:noTemp', ...
-        ['Этап 6 пропущен: канал температуры не задан (cfg.tempCol) ', ...
-         'или отсутствует в данных. Температурная компенсация не выполнялась.']);
+        ['Этап 6 [%s] пропущен: канал температуры не задан (cfg.tempCol) ', ...
+         'или отсутствует в данных.'], modeLabel);
+    S.X_norm = X_norm;  S.normInfo = normInfo;  S.cacheVersion = cfg.cacheVersion;
+    save(fullfile(cfg.resultsDir, sprintf('stage_06_%s.mat', modeLabel)), '-struct', 'S');
     return;
 end
 
-T = Tm{:, cfg.colNames{cfg.tempCol}};
+T = Tm{idxMode, cfg.colNames{cfg.tempCol}};
 
-%% --- Температура не константа? (проверка на маске режима) ---
-idxOn = find(mask & ~isnan(T));
+%% --- Температура не константа? ---
+idxOn = find(~isnan(T));
 if numel(idxOn) < 10
-    normInfo.skipReason = 'Мало валидных точек температуры на маске';
-    warning('s06:tooFewT', 'Этап 6 пропущен: мало валидных значений температуры.');
+    normInfo.skipReason = 'Мало валидных точек температуры';
+    warning('s06:tooFewT', 'Этап 6 [%s] пропущен: мало валидных значений температуры.', modeLabel);
+    S.X_norm = X_norm;  S.normInfo = normInfo;  S.cacheVersion = cfg.cacheVersion;
+    save(fullfile(cfg.resultsDir, sprintf('stage_06_%s.mat', modeLabel)), '-struct', 'S');
     return;
 end
 if var(T(idxOn), 'omitnan') <= 0
     normInfo.skipReason = 'Температура константа (вариации нет)';
     warning('s06:constTemp', ...
-        'Этап 6 пропущен: температура неизменна, компенсация бессмысленна.');
+        'Этап 6 [%s] пропущен: температура неизменна, компенсация бессмысленна.', modeLabel);
+    S.X_norm = X_norm;  S.normInfo = normInfo;  S.cacheVersion = cfg.cacheVersion;
+    save(fullfile(cfg.resultsDir, sprintf('stage_06_%s.mat', modeLabel)), '-struct', 'S');
     return;
 end
 
-%% --- Компенсация проводимости ---
+%% --- Компенсация проводимости к 25 C ---
 kCol  = normInfo.condCol;
 kappa = X_pca(idxOn, kCol);
 Ti    = T(idxOn);
 validK = ~isnan(kappa) & ~isnan(Ti);
 
-% Корреляция ДО
 normInfo.corrBefore = corr(kappa(validK), Ti(validK));
-
-% Формула приведения к 25 C
 kappa25 = kappa ./ (1 + cfg.alphaCond .* (Ti - 25));
-
-% Корреляция ПОСЛЕ
 normInfo.corrAfter = corr(kappa25(validK), Ti(validK));
 
-% Запись результата ТОЛЬКО на строки маски (вне маски - исходные значения)
 X_norm(idxOn, kCol) = kappa25;
 
-%% --- Контроль: корреляция должна снизиться ---
+%% --- Контроль ---
 normInfo.applied = true;
-fprintf('Этап 6: температурная компенсация проводимости (alpha=%.3f)\n', ...
-    cfg.alphaCond);
+fprintf('Этап 6 [%s]: температурная компенсация проводимости (alpha=%.3f)\n', ...
+    modeLabel, cfg.alphaCond);
 fprintf('  corr(kappa, T): до = %.3f, после = %.3f\n', ...
     normInfo.corrBefore, normInfo.corrAfter);
 if normInfo.corrAfter > normInfo.corrBefore
@@ -79,5 +78,5 @@ if normInfo.corrAfter > normInfo.corrBefore
 end
 
 S.X_norm = X_norm;  S.normInfo = normInfo;  S.cacheVersion = cfg.cacheVersion;
-save(fullfile(cfg.resultsDir, 'stage_06.mat'), '-struct', 'S');
+save(fullfile(cfg.resultsDir, sprintf('stage_06_%s.mat', modeLabel)), '-struct', 'S');
 end

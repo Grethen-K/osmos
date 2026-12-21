@@ -1,6 +1,10 @@
+function fin = s12_final_test(model, thr, cfg, split, modeLabel)
+% S12_FINAL_TEST Evaluate the frozen per-mode PCA model on independent test
+% observations of the same mode.
 
-function fin = s12_final_test(model, thr, cfg, split)
-% S12_FINAL_TEST Evaluate the frozen PCA model on independent test observations.
+if nargin < 5 || isempty(modeLabel)
+    modeLabel = 'mode';
+end
 
 if ~isfolder(cfg.resultsDir)
     mkdir(cfg.resultsDir);
@@ -11,38 +15,37 @@ validPositions = find(validStats);
 
 T2test = model.statTest.T2(validStats);
 Qtest = model.statTest.Q(validStats);
-idxTest = split.idxTest(validStats);
+idxTestGlobal = split.idxTestGlobal(validStats);   % workbook row numbers
 
 exc = T2test > thr.T2 | Qtest > thr.Q;
-[alarm, events] = persistenceRule(exc, cfg, idxTest);
+[alarm, events] = persistenceRule(exc, cfg, idxTestGlobal);
 
 nTest = numel(T2test);
-
 if nTest == 0
     error('s12:NoValidTestRows', ...
         'No complete PCA statistics are available in the test block.');
 end
 
+fin.modeLabel = modeLabel;
 fin.nTest = nTest;
 fin.nSelectedTest = numel(split.idxTest);
 fin.validSampleHours = nTest * cfg.dt / 3600;
 fin.testBlockHours = split.nTimeTest * cfg.dt / 3600;
 fin.testHours = fin.testBlockHours;
 fin.hours = fin.testBlockHours;
-
 fin.fracExcT2 = mean(T2test > thr.T2);
 fin.fracExcQ = mean(Qtest > thr.Q);
 fin.nAlarms = nnz(alarm);
 fin.alarmsPerHour = fin.nAlarms / max(fin.hours, eps);
-
 fin.events = events;
 fin.thr = thr;
 fin.modelK = model.k;
 fin.disclaimer = thr.disclaimer;
 
 %% Build event table using original workbook sample numbers
+% events(j).start/end are LOCAL positions within the test arrays; the bounds
+% check is performed in local coordinates, then mapped to global samples.
 nEvents = numel(events);
-
 startSample = zeros(nEvents, 1);
 endSample = zeros(nEvents, 1);
 elapsedStartMin = zeros(nEvents, 1);
@@ -53,36 +56,27 @@ Qm = zeros(nEvents, 1);
 for j = 1:nEvents
     s = events(j).start;
     e = events(j).end;
-
     if s < 1 || e > nTest || s > e
-        error('s12:InvalidEventIndex', ...
-            'Event %d contains invalid observation indices.', j);
+        error('s12:InvalidEventIndex', 'Event %d contains invalid observation indices.', j);
     end
-
-    globalStart = idxTest(s);
-    globalEnd = idxTest(e);
-
+    globalStart = idxTestGlobal(s);
+    globalEnd = idxTestGlobal(e);
     startSample(j) = cfg.startSample + globalStart - 1;
     endSample(j) = cfg.startSample + globalEnd - 1;
-
     elapsedStartMin(j) = (globalStart - 1) * cfg.dt / 60;
     durMin(j) = (e - s + 1) * cfg.dt / 60;
-
     T2m(j) = max(T2test(s:e), [], 'omitnan');
     Qm(j) = max(Qtest(s:e), [], 'omitnan');
 end
 
-Tevt = table( ...
-    startSample, endSample, elapsedStartMin, durMin, T2m, Qm, ...
+Tevt = table(startSample, endSample, elapsedStartMin, durMin, T2m, Qm, ...
     'VariableNames', ...
-    {'startSample', 'endSample', 'elapsedStartMin', ...
-     'durMin', 'T2max', 'Qmax'});
-
+    {'startSample', 'endSample', 'elapsedStartMin', 'durMin', 'T2max', 'Qmax'});
 fin.eventsTable = Tevt;
 
-writetable(Tevt, fullfile(cfg.resultsDir, 'events_test.csv'));
+writetable(Tevt, fullfile(cfg.resultsDir, sprintf('events_test_%s.csv', modeLabel)));
 
-fprintf('\n=== Stage 12: frozen-model test ===\n');
+fprintf('\n=== Stage 12 [%s]: frozen-model test ===\n', modeLabel);
 fprintf('Valid test observations: %d; complete test rows selected: %d.\n', ...
     nTest, fin.nSelectedTest);
 fprintf('Full test-block time: %.2f h; complete-sample exposure: %.2f h.\n', ...
@@ -92,7 +86,7 @@ fprintf('Threshold exceedances: T2 %.2f%%, Q %.2f%%.\n', ...
 fprintf('Persistent alarms: %d (%.2f per elapsed test hour); events: %d.\n', ...
     fin.nAlarms, fin.alarmsPerHour, height(Tevt));
 
-%% Plot test statistics
+%% Plot test statistics (local test positions on the x axis)
 fig = figure('Visible', 'off', 'Color', 'w');
 tiledlayout(2, 1);
 
@@ -100,13 +94,10 @@ nexttile;
 plot(model.statTest.T2, 'b', 'LineWidth', 0.8);
 hold on;
 yline(thr.T2, '--r', 'thr_{T2}');
-
 alarmPlotPositions = validPositions(alarm);
-
 plot(alarmPlotPositions, model.statTest.T2(alarmPlotPositions), ...
     'rv', 'MarkerFaceColor', 'r');
-
-title('Test: Hotelling T^2');
+title(sprintf('Test [%s]: Hotelling T^2', modeLabel), 'Interpreter', 'none');
 ylabel('T^2');
 grid on;
 
@@ -114,25 +105,19 @@ nexttile;
 plot(model.statTest.Q, 'b', 'LineWidth', 0.8);
 hold on;
 yline(thr.Q, '--r', 'thr_Q');
-
 plot(alarmPlotPositions, model.statTest.Q(alarmPlotPositions), ...
     'rv', 'MarkerFaceColor', 'r');
-
-title('Test: residual Q (SPE)');
+title(sprintf('Test [%s]: residual Q (SPE)', modeLabel), 'Interpreter', 'none');
 xlabel('Complete test observation index');
 ylabel('Q');
 grid on;
 
-exportgraphics(fig, ...
-    fullfile(cfg.resultsDir, 'fig12_final_test.png'), ...
-    'Resolution', 150);
-
-savefig(fig, fullfile(cfg.resultsDir, 'fig12_final_test.fig'));
+exportgraphics(fig, fullfile(cfg.resultsDir, ...
+    sprintf('fig12_final_test_%s.png', modeLabel)), 'Resolution', 150);
+savefig(fig, fullfile(cfg.resultsDir, sprintf('fig12_final_test_%s.fig', modeLabel)));
 close(fig);
 
 S.fin = fin;
 S.cacheVersion = cfg.cacheVersion;
-
-save(fullfile(cfg.resultsDir, 'stage_12.mat'), '-struct', 'S');
-
+save(fullfile(cfg.resultsDir, sprintf('stage_12_%s.mat', modeLabel)), '-struct', 'S');
 end

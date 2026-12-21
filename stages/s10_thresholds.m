@@ -1,5 +1,10 @@
-function thr = s10_thresholds(model, cfg)
-% S10_THRESHOLDS Calibrate empirical limits on complete validation statistics.
+function thr = s10_thresholds(model, cfg, modeLabel)
+% S10_THRESHOLDS Calibrate empirical limits on complete validation statistics
+% of one operating mode. Each mode gets its own T2/Q control limits.
+
+if nargin < 3 || isempty(modeLabel)
+    modeLabel = 'mode';
+end
 
 pct = getCfg(cfg, 'thrPercentile', 99);
 minVal = getCfg(cfg, 'minValN', 200);
@@ -12,8 +17,7 @@ Qv = Qall(valid);
 nVal = numel(T2v);
 
 if nVal < 5
-    error('s10:ValTooSmall', ...
-        'Only %d complete validation observations are available.', nVal);
+    error('s10:ValTooSmall', 'Only %d complete validation observations are available.', nVal);
 end
 if ~isscalar(pct) || ~isfinite(pct) || pct <= 0 || pct > 99.5
     error('s10:BadPercentile', 'cfg.thrPercentile must be in (0, 99.5].');
@@ -26,8 +30,9 @@ thr.nVal = nVal;
 thr.disclaimer = nVal < minVal;
 thr.fracExcValT2 = mean(T2v > thr.T2);
 thr.fracExcValQ = mean(Qv > thr.Q);
+thr.modeLabel = modeLabel;
 
-fprintf('\n=== Stage 10: empirical thresholds (%gth percentile) ===\n', pct);
+fprintf('\n=== Stage 10 [%s]: empirical thresholds (%gth percentile) ===\n', modeLabel, pct);
 fprintf('thr_T2 = %.6g, thr_Q = %.6g; complete validation rows = %d.\n', ...
     thr.T2, thr.Q, nVal);
 fprintf('Validation exceedances: T2 %.2f%%, Q %.2f%%.\n', ...
@@ -41,5 +46,5 @@ end
 
 S.thr = thr;
 S.cacheVersion = cfg.cacheVersion;
-save(fullfile(cfg.resultsDir, 'stage_10.mat'), '-struct', 'S');
+save(fullfile(cfg.resultsDir, sprintf('stage_10_%s.mat', modeLabel)), '-struct', 'S');
 end
