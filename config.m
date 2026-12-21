@@ -56,9 +56,25 @@ cfg.mode3.levelCol       = 1;                     % L_mid (column A)
 cfg.mode3.names          = {'steady', 'rise', 'fall'};
 cfg.mode3.ids            = [1 2 3];
 cfg.mode3.smoothWin      = 5;                     % median+mean smoothing, samples (75 s)
-cfg.mode3.derivWin       = 13;                    % local-trend window, samples (~3.25 min)
-cfg.mode3.slopeSigmaK    = 3;                     % robust-sigma multiplier for the slope threshold
-cfg.mode3.absSlopeMin    = 0.02;                  % absolute floor, level units per minute
+cfg.mode3.derivWin       = 9;                     % local-trend window, samples (135 s)
+
+% --- Method selection ---
+% 'slope' = approach A: hysteresis with soft fall + adaptive rise (default)
+% 'band'  = approach B: explicit steady corridor [steadyBand(1), steadyBand(2)]
+cfg.mode3.method         = 'band';
+
+% --- Approach A thresholds (units/min via sigma multipliers) ---
+cfg.mode3.slopeSigmaK_rise     = 1.5;   % legacy hard rise threshold (used for band cap)
+cfg.mode3.slopeSigmaK_fall     = 3.0;   % legacy hard fall threshold (used for band cap)
+cfg.mode3.slopeSigmaK_fallExit = 1.0;   % soft fall: enter at 3.0*sigma, exit at 1.0*sigma
+cfg.mode3.slopeSigmaK_riseSlow = 1.0;   % slow rise enter/exit (catches ramps)
+cfg.mode3.slopeSigmaK_riseFast = 2.0;   % fast rise hold: keeps slow neighbours in rise
+cfg.mode3.absSlopeMin          = 0.5;   % absolute floor, level units per minute
+
+% --- Approach B steady corridor (used only when method = 'band') ---
+% Example: steady = slopes in [-0.3, +0.3] units/min; outside -> fall/rise by sign.
+cfg.mode3.steadyBand     = [-0.3 0.3];  % [sMin, sMax], level units per minute
+
 cfg.mode3.minRun         = ceil(2 * 60 / cfg.dt); % shortest segment kept, samples (2 min)
 cfg.mode3.closeGap       = 2;                     % bridge short gaps inside one mode, samples
 cfg.mode3.levelMin       = [];                    % optional physical floor; [] disables

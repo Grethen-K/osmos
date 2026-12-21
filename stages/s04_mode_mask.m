@@ -7,16 +7,29 @@ function [modeId, modeInfo] = s04_mode_mask(Tm, cfg)
 %       3 = fall   (level decreasing)
 %       0 = unknown / invalid (missing level or undefined trend)
 %
-%   Noise-robust algorithm:
+%   Algorithm (v3, two approaches selectable via cfg.mode3.method):
+%
+%     'slope' (default, approach A: soft fall + adaptive rise)
 %       1. Robust smoothing of the level (moving median + moving mean).
 %       2. Local trend = slope of the least-squares line inside a sliding
 %          window centered at the current sample, level units per minute.
 %          For a centered window E[t] = i and Var(t) = (w^2-1)/12, so the
 %          slope is (E[t*x] - i*E[x]) / ((w^2-1)/12).
-%       3. Slope threshold: max(absSlopeMin, slopeSigmaK * sigma), where
+%       3. Asymmetric/hysteresis thresholds:
+%            fall:  enter at -thrFall, exit at -thrFallExit (soft)
+%            rise:  enter at +thrRiseSlow (catches slow ramps), exit at
+%                   +thrRiseExit; a fast sub-run (> thrRiseFast) inside a
+%                   rise keeps the whole run labelled rise.
 %          sigma is the robust MAD scale of the trend over the record.
 %       4. Morphological cleanup: short gaps inside one mode are closed,
 %          short runs are merged into their longer neighbours.
+%
+%     'band' (approach B: explicit steady corridor)
+%       Steady is defined as an explicit slope band
+%           steadyBand = [sMin, sMax]  (level units per minute).
+%       Everything below sMin -> fall, above sMax -> rise.
+%       The band is intersected with the sigma-based thresholds so that
+%       extreme noise still cannot create spurious modes.
 %
 %   Outputs:
 %       modeId   - n x 1 vector of mode ids per source observation.
@@ -44,33 +57,72 @@ denom = (w * w - 1) / 12;                       % Var(t) of t = i-kb .. i+kf
 slope = (mtx - idxAll .* mx) / denom;           % E[t]=i for a centered window
 slopePerMin = slope * 60 / cfg.dt;
 
-%% --- Robust slope threshold ---
+%% --- Robust slope scale ---
 sValid = slopePerMin(isfinite(slopePerMin));
 if numel(sValid) < 10
     error('s04:TooFewValid', 'Too few valid level observations to segment modes.');
 end
 medS = median(sValid);
 sigmaS = 1.4826 * median(abs(sValid - medS));
-thrSlope = max(cfg.mode3.absSlopeMin, cfg.mode3.slopeSigmaK * sigmaS);
 
-%% --- Raw mode assignment ---
-modeId = ones(n, 1);                        % default: steady
-modeId(slopePerMin >  thrSlope) = 2;        % rise
-modeId(slopePerMin < -thrSlope) = 3;        % fall
+%% --- Thresholds ---
+m3 = cfg.mode3;
+if isfield(m3, 'absSlopeMin'), absMin = m3.absSlopeMin; else, absMin = 0; end
+
+% Rise/fall sigma multipliers (with fallbacks)
+if isfield(m3, 'slopeSigmaK_rise'), kRise = m3.slopeSigmaK_rise; else, kRise = 1.5; end
+if isfield(m3, 'slopeSigmaK_fall'), kFall = m3.slopeSigmaK_fall; else, kFall = 3.0; end
+if isfield(m3, 'slopeSigmaK_fallExit'), kFallExit = m3.slopeSigmaK_fallExit; else, kFallExit = 1.0; end
+if isfield(m3, 'slopeSigmaK_riseSlow'), kRiseSlow = m3.slopeSigmaK_riseSlow; else, kRiseSlow = 1.0; end
+if isfield(m3, 'slopeSigmaK_riseFast'), kRiseFast = m3.slopeSigmaK_riseFast; else, kRiseFast = 2.0; end
+
+thrRise      = max(absMin, kRise      * sigmaS);
+thrFall      = max(absMin, kFall      * sigmaS);
+thrFallExit  = max(absMin, kFallExit  * sigmaS);
+thrRiseSlow  = max(absMin, kRiseSlow  * sigmaS);
+thrRiseFast  = max(absMin, kRiseFast  * sigmaS);
+
+% Steady band (approach B)
+if isfield(m3, 'steadyBand') && ~isempty(m3.steadyBand)
+    band = m3.steadyBand;
+    bandLo = max(band(1), -thrFall);
+    bandHi = min(band(2),  thrRise);
+else
+    bandLo = -thrFallExit;
+    bandHi =  thrRiseSlow;
+end
+
+%% --- Mode assignment ---
+method = 'slope';
+if isfield(m3, 'method') && ~isempty(m3.method)
+    method = m3.method;
+end
+
 bad = ~isfinite(x) | ~isfinite(slopePerMin);
+modeId = ones(n, 1);   % default steady
+
+if strcmpi(method, 'band')
+    % Approach B: explicit steady corridor, sign decides outside
+    modeId(slopePerMin > bandHi) = 2;   % rise
+    modeId(slopePerMin < bandLo) = 3;   % fall
+else
+    % Approach A: hysteresis state machine
+    modeId = assignHysteresis(slopePerMin, bad, thrRiseSlow, thrRiseFast, thrFall, thrFallExit);
+end
+
 modeId(bad) = 0;
-if ~isempty(cfg.mode3.levelMin)
-    modeId(x < cfg.mode3.levelMin) = 0;
+if ~isempty(m3.levelMin)
+    modeId(x < m3.levelMin) = 0;
 end
 
 %% --- Morphological cleanup ---
-modeId = closeShortGaps(modeId, cfg.mode3.closeGap);
-modeId = mergeShortRuns(modeId, cfg.mode3.minRun);
+modeId = closeShortGaps(modeId, m3.closeGap);
+modeId = mergeShortRuns(modeId, m3.minRun);
 modeId(bad) = 0;   % invalid observations stay invalid
 
 %% --- Per-mode statistics, combined tables, summary table ---
-ids = cfg.mode3.ids;
-names = cfg.mode3.names;
+ids = m3.ids;
+names = m3.names;
 Tmode = cell(1, numel(ids));
 summary = table();
 for m = 1:numel(ids)
@@ -116,20 +168,32 @@ modeInfo.names = names;
 modeInfo.ids = ids;
 modeInfo.counts = summary.nSamples;
 modeInfo.coverage = summary.nSamples / n;
-modeInfo.thrSlope_perMin = thrSlope;
+modeInfo.method = method;
+modeInfo.thrRise_perMin = thrRise;
+modeInfo.thrFall_perMin = thrFall;
+modeInfo.thrFallExit_perMin = thrFallExit;
+modeInfo.thrRiseSlow_perMin = thrRiseSlow;
+modeInfo.thrRiseFast_perMin = thrRiseFast;
+modeInfo.steadyBand_perMin = [bandLo bandHi];
 modeInfo.sigmaSlope_perMin = sigmaS;
 modeInfo.medianSlope_perMin = medS;
 modeInfo.slopePerMin = slopePerMin;
 modeInfo.smoothedLevel = xs;
-modeInfo.smoothWin = cfg.mode3.smoothWin;
-modeInfo.derivWin = cfg.mode3.derivWin;
+modeInfo.smoothWin = m3.smoothWin;
+modeInfo.derivWin = m3.derivWin;
 modeInfo.summary = summary;
 modeInfo.Tmode = Tmode;
 
 %% --- Report ---
-fprintf('\n=== Stage 4: three-mode segmentation of %s ===\n', lvlName);
-fprintf('Robust slope scale sigma = %.4f units/min; threshold = %.4f units/min.\n', ...
-    sigmaS, thrSlope);
+fprintf('\n=== Stage 4: three-mode segmentation of %s (method = %s) ===\n', lvlName, method);
+fprintf('Robust slope scale sigma = %.4f units/min.\n', sigmaS);
+if strcmpi(method, 'band')
+    fprintf('Steady corridor: [%.4f, %.4f] units/min (sigma-limits: rise +%.4f, fall -%.4f).\n', ...
+        bandLo, bandHi, thrRise, thrFall);
+else
+    fprintf('Thresholds: rise enter +%.4f (slow) / +%.4f (fast), exit +%.4f; fall enter -%.4f, exit -%.4f units/min.\n', ...
+        thrRiseSlow, thrRiseFast, thrRiseSlow, thrFall, thrFallExit);
+end
 for m = 1:numel(ids)
     fprintf('Mode %d (%s): %d samples (%.1f min, %.1f%% of record), longest run %d samples.\n', ...
         ids(m), names{m}, summary.nSamples(m), summary.duration_min(m), ...
@@ -170,7 +234,7 @@ for m = 1:numel(ids)
         'DisplayName', names{m});
 end
 hold off;
-title(sprintf('Stage 4: %s segmentation into three operating modes', lvlName), ...
+title(sprintf('Stage 4: %s segmentation into three operating modes (%s)', lvlName, method), ...
     'Interpreter', 'none');
 xlabel('Source observation index (15 s sampling)');
 ylabel('Level');
@@ -179,8 +243,15 @@ legend('show', 'Location', 'best');
 
 nexttile;
 hold on;
-plot(nan, nan, '--', 'Color', colors(2, :), 'DisplayName', sprintf('+%.3g threshold', thrSlope));
-plot(nan, nan, '--', 'Color', colors(3, :), 'DisplayName', sprintf('-%.3g threshold', thrSlope));
+if strcmpi(method, 'band')
+    plot(nan, nan, '--', 'Color', colors(2, :), 'DisplayName', sprintf('+%.3g band edge', bandHi));
+    plot(nan, nan, '--', 'Color', colors(3, :), 'DisplayName', sprintf('-%.3g band edge', bandLo));
+else
+    plot(nan, nan, '--', 'Color', colors(2, :), 'DisplayName', sprintf('+%.3g rise enter', thrRiseSlow));
+    plot(nan, nan, '-.', 'Color', colors(2, :), 'DisplayName', sprintf('+%.3g rise fast', thrRiseFast));
+    plot(nan, nan, '--', 'Color', colors(3, :), 'DisplayName', sprintf('-%.3g fall enter', thrFall));
+    plot(nan, nan, '-.', 'Color', colors(3, :), 'DisplayName', sprintf('-%.3g fall exit', thrFallExit));
+end
 plot(nan, nan, ':', 'Color', [0.5 0.5 0.5], 'DisplayName', 'Zero');
 for m = 1:numel(ids)
     sel = (modeId == ids(m));
@@ -198,6 +269,62 @@ legend('show', 'Location', 'best');
 exportgraphics(fig, fullfile(cfg.resultsDir, 'fig04_mode_mask.png'), 'Resolution', 150);
 savefig(fig, fullfile(cfg.resultsDir, 'fig04_mode_mask.fig'));
 close(fig);
+end
+
+function modeId = assignHysteresis(s, bad, thrRiseSlow, thrRiseFast, thrFall, thrFallExit)
+% ASSIGNHYSTERESIS Label modes with enter/exit thresholds and fast-run hold.
+%   State machine per sample:
+%     steady -> rise  when s > thrRiseSlow
+%     steady -> fall  when s < -thrFall
+%     rise   -> steady when s < thrRiseSlow (hysteresis: slow threshold)
+%     fall   -> steady when s > -thrFallExit
+%   Additionally, any sample with s > thrRiseFast inside a rise run keeps
+%   the surrounding slow samples of the same run labelled rise (prevents
+%   splitting a refill into steady pieces when the pump changes speed).
+n = numel(s);
+modeId = ones(n, 1);
+state = 1; % start steady
+for i = 1:n
+    if bad(i)
+        state = 1;
+        modeId(i) = 0;
+        continue;
+    end
+    switch state
+        case 1 % steady
+            if s(i) > thrRiseSlow
+                state = 2;
+            elseif s(i) < -thrFall
+                state = 3;
+            end
+        case 2 % rise
+            if s(i) < thrRiseSlow
+                state = 1;
+            end
+        case 3 % fall
+            if s(i) > -thrFallExit
+                state = 1;
+            end
+    end
+    modeId(i) = state;
+end
+
+% Fast-run hold: within each rise run, samples above thrRiseFast are kept;
+% neighbours of the same run that dipped below thrRiseSlow are pulled back
+% into rise if the run contains at least one fast sample.
+d = [true; diff(modeId) ~= 0];
+rs = find(d);
+re = [rs(2:end) - 1; n];
+for r = 1:numel(rs)
+    if modeId(rs(r)) ~= 2
+        continue;
+    end
+    seg = rs(r):re(r);
+    if any(s(seg) > thrRiseFast)
+        % extend rise over internal slow dips
+        modeId(seg) = 2;
+    end
+end
 end
 
 function modeId = closeShortGaps(modeId, maxGap)
