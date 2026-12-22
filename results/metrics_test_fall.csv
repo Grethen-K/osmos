@@ -1,0 +1,2 @@
+mode,nTest,k,uclT2,uclQ,thrPercentile,fracExcT2,fracExcQ,fracExcAny,nAlarmPts,FAR_persist,alarmsPerHour,nEvents,pass_rawT2,pass_rawQ,pass_persistFAR,pass_nEvents,pass_alarmsPerHour,pass_overall
+fall,267,4,46.016023333048,1.95851079772491,99,0,0.0149812734082397,0.0149812734082397,0,0,0,0,1,1,1,1,1,1
