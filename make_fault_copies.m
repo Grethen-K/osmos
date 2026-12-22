@@ -1,21 +1,43 @@
 function report = make_fault_copies()
-% MAKE_FAULT_COPIES Create two semi-synthetic fault copies of source data.
+% MAKE_FAULT_COPIES  Create two semi-synthetic fault copies of the source workbook.
 %
-% Fault 1: first-stage membrane fouling
-%   E decreases, M increases, D remains unchanged.
+% Fault 1 - first-stage membrane fouling (1-5000_fault1_membrane.xlsx):
+%   E  : decreases to the lower exploitation limit (1 bar);
+%   M  : increases to the upper exploitation limit (7 archive units).
+%   F is intentionally NOT shifted: its baseline (~0.2 bar) is far below
+%   E's, so repeating E's absolute delta (~-3.7 bar) would drive F below
+%   its physical range (see cfg.physRange, column F = [0, 0.472]).
 %
-% Fault 2: insufficient raw-water supply
-%   B and C decrease.
+% Fault 2 - insufficient raw-water supply (1-5000_fault2_low_feed.xlsx):
+%   B,C  : decrease by ~10% of the baseline on a COMMON absolute shift, so
+%          dP_BC = B - C is preserved exactly at every time step;
+%   D    : decreases by ~10% of its own baseline;
+%   G,H,I: decrease by ~20% of the baseline on a COMMON absolute shift,
+%          so all pairwise differences in the pressure cascade
+%          (G-H, H-I, G-I) are preserved.
 %
-% Important:
-%   - source workbook is not modified;
-%   - train and validation observations remain unchanged;
-%   - perturbations are applied only inside a selected working test segment;
-%   - all changes are linear additive perturbations:
+% The fault event lasts ~100 points (80-point linear ramp + 20-point
+% plateau, plateau length = cfg.persist.win). The scenario window must be
+% OPERATING (unit pressurised: B,C > 0.5 bar; D,E > 2 bar) and, whenever
+% the mode mask is available, entirely inside one steady mode (id = 1).
+% The mask is read from stage_04.mat; in the current pipeline modeId covers
+% the RETAINED observations (rows cfg.startSample:5000, 4551 values), so
+%       sourceRow = maskIndex + cfg.startSample - 1.
+% The old all-rows mask (5000 values) is also accepted.
 %
-%       x_fault(t) = x_source(t) + A * r(t)
+% The level-based mask cannot distinguish a STOPPED unit (tank level flat,
+% stage pressures ~0) from an operating steady mode: in the current
+% workbook every level-steady segment is a stopped period. The window
+% search therefore always requires the operating state ON TOP of mode 1.
+% If the default window 4110:4209 is not a steady operating run, the
+% scenario is moved to the nearest qualifying run of at least minRunLen
+% samples after the reference rows; if no steady operating run exists at
+% all, it falls back to the nearest fully operating window and the loss of
+% the steady-mode guarantee is reported (console, audit report note,
+% saved steadyGuarantee flag).
 %
-%   where r(t) grows from 0 to 1 and then remains equal to 1.
+% All perturbations are linear additive:
+%   x_fault(t) = x_source(t) + A * r(t),   r: 0 -> 1 on the ramp, then 1.
 
 projectRoot = fileparts(mfilename('fullpath'));
 if isempty(projectRoot)
@@ -58,51 +80,202 @@ if nRows ~= 5000
          'Found %d rows.'], nRows);
 end
 
-% Excel columns:
+% Excel column indices
 B = 2;
 C = 3;
 D = 4;
 E = 5;
+F = 6;
+G = 7;
+H = 8;
+I = 9;
 M = 13;
+
+%% Operating-state guard (indexed by source row)
+% The RO unit must be pressurised on both stages while the scenario runs.
+% The level-based mode mask alone labels stopped periods (stage pressures
+% ~0, tank level flat) as steady, so every candidate window is checked
+% against the working state as well. Thresholds mirror the validation
+% block below.
+opOK = all(isfinite(X0(:, [B C D E])), 2) & ...
+       all(X0(:, [B C]) > 0.5, 2) & ...
+       all(X0(:, [D E]) > 2, 2);
+
+%% Load mode mask from stage_04 (optional but recommended)
+
+% New pipeline (3 modes): modeId has one value per RETAINED observation
+% (rows cfg.startSample:5000 -> 4551 values). Mapping to source rows:
+%   sourceRow = maskIndex + maskOffset,  maskOffset = cfg.startSample - 1.
+% The old all-rows mask (numel == nRows) is also accepted.
+modeId = [];
+maskOffset = 0;   % sourceRow = maskIndex + maskOffset
+
+stage4File = fullfile(resultsDir, 'stage_04.mat');
+if isfile(stage4File)
+    S = load(stage4File, 'modeId');
+    if isfield(S, 'modeId')
+        if numel(S.modeId) == nRows
+            % Old format: mask covers all source rows 1:5000.
+            modeId = S.modeId(:);
+            maskOffset = 0;
+            fprintf('Mode mask covers all %d source rows.\n', nRows);
+        elseif numel(S.modeId) == (nRows - cfg.startSample + 1)
+            % Current format: mask covers retained rows cfg.startSample:5000.
+            modeId = S.modeId(:);
+            maskOffset = cfg.startSample - 1;
+            fprintf(['Mode mask covers retained rows %d:%d ', ...
+                     '(source row = mask index + %d).\n'], ...
+                cfg.startSample, nRows, maskOffset);
+        else
+            warning('FaultInjection:ModeMaskSize', ...
+                ['stage_04.mat modeId has %d entries (expected %d or %d); ', ...
+                 'mode validation skipped.'], ...
+                numel(S.modeId), nRows, nRows - cfg.startSample + 1);
+        end
+    end
+else
+    warning('FaultInjection:NoModeMask', ...
+        'stage_04.mat not found; mode validation skipped. Run main first.');
+end
 
 %% Verify chronological test start
 
-nRetained = nRows - cfg.startSample + 1;
-
+nRetained  = nRows - cfg.startSample + 1;   % 4551 in the current pipeline
 nTrainTime = floor(cfg.splitRatio(1) * nRetained);
 nValTime   = floor(cfg.splitRatio(2) * nRetained);
 
 % Original workbook row number, not the retained-table index.
 testStart = cfg.startSample + nTrainTime + nValTime;
 
-% For the current workbook testStart must be 4090.
 fprintf('Test block starts at source row %d.\n', testStart);
 
-%% Scenario window
+%% Scenario window: ~100 points (80-point ramp + 20-point plateau)
 
-% Twenty samples = five minutes at the configured sampling interval.
-nPersist = cfg.persist.win;
+nPersist  = cfg.persist.win;          % plateau = 20 points (5 minutes)
+nEvent    = 100;                      % total event length, points
+nRamp     = nEvent - nPersist;        % 80 points
+minRunLen = nEvent;                   % required steady-run length; set to
+                                      % 287 here if a longer guard run
+                                      % is required by the supervisor
 
-refRows = testStart:(testStart + nPersist - 1);  % 4090:4109
-t0 = refRows(end) + 1;                          % 4110
+refRows      = testStart:(testStart + nPersist - 1);  % 4090:4109
+t0_default   = refRows(end) + 1;                      % 4110
+tEnd_default = t0_default + nEvent - 1;               % 4209
+t1_default   = tEnd_default - nPersist;               % 4189
 
-% Last row of the selected continuous first-stage working segment.
-tEnd = 4396;
-
-% Twenty samples remain after the end of the linear ramp.
-t1 = tEnd - nPersist;                           % 4376
-
-if t0 <= refRows(end) || t1 <= t0 || tEnd >= nRows
+if t0_default <= refRows(end) || t1_default <= t0_default || ...
+        tEnd_default > nRows
     error('FaultInjection:BadScenarioWindow', ...
-        'Invalid scenario boundaries.');
+        'Invalid default scenario boundaries.');
+end
+
+%% Adjust the scenario window: operating state required, steady mode preferred
+
+t0 = t0_default;
+t1 = t1_default;
+tEnd = tEnd_default;
+windowAdjusted  = false;
+steadyGuarantee = false;   % true only when the mask confirms mode 1
+
+if ~isempty(modeId)
+    % Source row of each mask entry; opOK is indexed by source row, so the
+    % operating state is sampled at maskSrc.
+    maskSrc  = (1:numel(modeId)).' + maskOffset;
+    steadyOp = (modeId == 1) & opOK(maskSrc);
+
+    idx0   = t0_default - maskOffset;
+    idxEnd = tEnd_default - maskOffset;
+
+    if idx0 >= 1 && idxEnd <= numel(modeId) && all(steadyOp(idx0:idxEnd))
+        steadyGuarantee = true;
+        fprintf(['Default scenario window %d:%d is entirely steady and ', ...
+                 'operating.\n'], t0_default, tEnd_default);
+    else
+        fprintf(['Default window %d:%d is not a steady operating run; ', ...
+                 'searching for the nearest one (>= %d samples) after ', ...
+                 'the reference...\n'], ...
+            t0_default, tEnd_default, minRunLen);
+
+        bestStart = findBestRun(steadyOp, maskOffset, refRows(end), ...
+                                t0_default, minRunLen);
+
+        if ~isempty(bestStart)
+            steadyGuarantee = true;
+            t0 = bestStart;
+            tEnd = t0 + nEvent - 1;
+            t1 = tEnd - nPersist;
+            windowAdjusted = true;
+            fprintf(['Scenario moved to the nearest steady operating run: ', ...
+                     'window %d:%d (ramp %d:%d, plateau %d:%d).\n'], ...
+                t0, tEnd, t0, t1, t1 + 1, tEnd);
+        else
+            % No steady operating run exists after the reference rows (in
+            % the current workbook every level-steady segment is a stopped
+            % period). Fall back to the nearest fully operating window;
+            % the steady-mode guarantee no longer holds and is reported.
+            warning('FaultInjection:NoSteadyOperatingRun', ...
+                ['No steady (mode 1) operating run of length >= %d exists ', ...
+                 'after the reference rows. Falling back to the nearest ', ...
+                 'operating window without the steady-mode guarantee.'], ...
+                minRunLen);
+
+            bestStart = findBestRun(opOK, 0, refRows(end), ...
+                                    t0_default, nEvent);
+            if isempty(bestStart)
+                error('FaultInjection:NoOperatingRun', ...
+                    ['No operating run of length >= %d exists after the ', ...
+                     'reference rows; the scenario cannot be placed.'], ...
+                    nEvent);
+            end
+
+            t0 = bestStart;
+            tEnd = t0 + nEvent - 1;
+            t1 = tEnd - nPersist;
+            windowAdjusted = true;
+
+            fprintf(['Scenario moved to the nearest operating run ', ...
+                     '(steady mode unavailable): window %d:%d ', ...
+                     '(ramp %d:%d, plateau %d:%d).\n'], ...
+                t0, tEnd, t0, t1, t1 + 1, tEnd);
+        end
+    end
+else
+    fprintf(['Mode mask unavailable; default window %d:%d is checked ', ...
+             'against the operating state only.\n'], ...
+        t0_default, tEnd_default);
+
+    if ~all(opOK(t0_default:tEnd_default))
+        bestStart = findBestRun(opOK, 0, refRows(end), t0_default, nEvent);
+        if isempty(bestStart)
+            error('FaultInjection:NoOperatingRun', ...
+                ['Default window %d:%d is not fully operating and no ', ...
+                 'operating run of length >= %d exists after the ', ...
+                 'reference rows.'], t0_default, tEnd_default, nEvent);
+        end
+        t0 = bestStart;
+        tEnd = t0 + nEvent - 1;
+        t1 = tEnd - nPersist;
+        windowAdjusted = true;
+        fprintf(['Scenario moved to the nearest operating run: window ', ...
+                 '%d:%d (ramp %d:%d, plateau %d:%d).\n'], ...
+            t0, tEnd, t0, t1, t1 + 1, tEnd);
+    end
 end
 
 plateauRows = (t1 + 1):tEnd;
-workRows = refRows(1):tEnd;
+workRows    = refRows(1):tEnd;
 
 fprintf('Reference rows: %d:%d\n', refRows(1), refRows(end));
-fprintf('Linear ramp:    %d:%d\n', t0, t1);
-fprintf('Plateau:        %d:%d\n', plateauRows(1), plateauRows(end));
+fprintf('Linear ramp:    %d:%d (%d points)\n', t0, t1, t1 - t0 + 1);
+fprintf('Plateau:        %d:%d (%d points)\n', ...
+    plateauRows(1), plateauRows(end), numel(plateauRows));
+if windowAdjusted
+    fprintf('NOTE: scenario window was moved; see messages above.\n');
+end
+if ~steadyGuarantee
+    fprintf(['NOTE: steady-mode guarantee is OFF for this scenario ', ...
+             '(no steady operating run in the mask).\n']);
+end
 
 %% Validate that the selected segment represents first-stage operation
 
@@ -122,7 +295,7 @@ if any(X0(workRows, D) <= 2) || any(X0(workRows, E) <= 2)
         'D or E indicates a stop/transition inside the scenario.');
 end
 
-%% Build the common linear ramp
+%% Build the common linear ramp profile
 
 r = zeros(nRows, 1);
 
@@ -134,30 +307,42 @@ r((t1 + 1):tEnd) = 1;
 
 % Outside t0:tEnd the multiplier remains zero.
 
-%% Determine amplitudes from source data and documented operating limits
+%% Determine amplitudes from the reference-window medians
 
-% Medians of the unchanged pre-fault reference window.
-referenceMedian = median(X0(refRows, :), 1, 'omitnan');
+refMed = median(X0(refRows, :), 1, 'omitnan');
 
-% Targets from the table of operating zones:
-% E = 1 bar: lower exploitation limit;
-% M = 7: upper exploitation limit in archive units;
-% B = C = 1 bar: lower exploitation limit.
+% --- Fault 1: membrane fouling ---
+% E -> 1 bar (lower exploitation limit); M -> 7 (upper exploitation limit).
+% F stays unchanged: shifting it by E's delta would leave its physical
+% range (F baseline ~0.2 bar vs. ampE ~-3.7 bar).
 targetE = 1.0;
 targetM = 7.0;
-targetB = 1.0;
-targetC = 1.0;
 
-ampE = targetE - referenceMedian(E);
-ampM = targetM - referenceMedian(M);
-ampB = targetB - referenceMedian(B);
-ampC = targetC - referenceMedian(C);
+ampE = targetE - refMed(E);
+ampM = targetM - refMed(M);
+
+% --- Fault 2: insufficient feed ---
+% B and C share ONE absolute shift equal to 10% of the SMALLER baseline,
+% so dP_BC = B - C is preserved exactly and neither channel drops
+% deeper than 10% of its own level.
+shiftBC = -0.10 * min(refMed(B), refMed(C));
+ampB = shiftBC;
+ampC = shiftBC;
+
+% D drops by ~10% of its own baseline.
+ampD = -0.10 * refMed(D);
+
+% G, H, I share ONE absolute shift equal to 20% of the SMALLEST baseline,
+% so all pairwise differences (G-H, H-I, G-I) are preserved.
+shiftGHI = -0.20 * min([refMed(G), refMed(H), refMed(I)]);
+ampG = shiftGHI;
+ampH = shiftGHI;
+ampI = shiftGHI;
 
 %% Fault copy 1: first-stage membrane fouling
 
 X1 = X0;
 
-% D is deliberately unchanged.
 X1(:, E) = X0(:, E) + ampE .* r;
 X1(:, M) = X0(:, M) + ampM .* r;
 
@@ -167,15 +352,19 @@ X2 = X0;
 
 X2(:, B) = X0(:, B) + ampB .* r;
 X2(:, C) = X0(:, C) + ampC .* r;
+X2(:, D) = X0(:, D) + ampD .* r;
+X2(:, G) = X0(:, G) + ampG .* r;
+X2(:, H) = X0(:, H) + ampH .* r;
+X2(:, I) = X0(:, I) + ampI .* r;
 
 %% Verify that only permitted cells changed
 
 verifyChanges(X0, X1, [E M], t0, tEnd, 'Fault 1');
-verifyChanges(X0, X2, [B C], t0, tEnd, 'Fault 2');
+verifyChanges(X0, X2, [B C D G H I], t0, tEnd, 'Fault 2');
 
-% Check configured physical limits.
+% Check configured physical limits for all modified channels.
 checkPhysicalRange(X1, cfg, [E M], 'Fault 1');
-checkPhysicalRange(X2, cfg, [B C], 'Fault 2');
+checkPhysicalRange(X2, cfg, [B C D G H I], 'Fault 2');
 
 %% Write copies; preserve the original workbook
 
@@ -189,94 +378,159 @@ writematrix(X2, fault2File, ...
 
 %% Build an audit report
 
-scenario = [
-    "Fault 1: membrane fouling";
-    "Fault 1: membrane fouling";
-    "Fault 2: insufficient feed";
-    "Fault 2: insufficient feed"
-    ];
+cols   = [E M B C D G H I];
+Xs     = {X1, X1, X2, X2, X2, X2, X2, X2};
+ampAll = [ampE; ampM; ampB; ampC; ampD; ampG; ampH; ampI];
 
-outputFile = [
-    string(fault1File);
-    string(fault1File);
-    string(fault2File);
-    string(fault2File)
-    ];
+scenario = [repmat("Fault 1: membrane fouling", 2, 1); ...
+            repmat("Fault 2: insufficient feed", 6, 1)];
 
-channel = ["E"; "M"; "B"; "C"];
+outputFile = [repmat(string(fault1File), 2, 1); ...
+              repmat(string(fault2File), 6, 1)];
 
-baselineMedian = [
-    referenceMedian(E);
-    referenceMedian(M);
-    referenceMedian(B);
-    referenceMedian(C)
-    ];
+channel = ["E"; "M"; "B"; "C"; "D"; "G"; "H"; "I"];
 
-targetValue = [targetE; targetM; targetB; targetC];
-amplitude   = [ampE; ampM; ampB; ampC];
+baselineMedian = refMed(cols).';
+targetValue    = baselineMedian + ampAll;
 
-plateauMin = [
-    min(X1(plateauRows, E));
-    min(X1(plateauRows, M));
-    min(X2(plateauRows, B));
-    min(X2(plateauRows, C))
-    ];
+plateauMin    = zeros(8, 1);
+plateauMedian = zeros(8, 1);
+plateauMax    = zeros(8, 1);
+for k = 1:8
+    v = Xs{k}(plateauRows, cols(k));
+    plateauMin(k)    = min(v);
+    plateauMedian(k) = median(v);
+    plateauMax(k)    = max(v);
+end
 
-plateauMedian = [
-    median(X1(plateauRows, E));
-    median(X1(plateauRows, M));
-    median(X2(plateauRows, B));
-    median(X2(plateauRows, C))
-    ];
+rowRampStart = repmat(t0, 8, 1);
+rowRampEnd   = repmat(t1, 8, 1);
+rowEventEnd  = repmat(tEnd, 8, 1);
+windowMoved  = repmat(windowAdjusted, 8, 1);
 
-plateauMax = [
-    max(X1(plateauRows, E));
-    max(X1(plateauRows, M));
-    max(X2(plateauRows, B));
-    max(X2(plateauRows, C))
-    ];
-
-rowRampStart = repmat(t0, 4, 1);
-rowRampEnd   = repmat(t1, 4, 1);
-rowEventEnd  = repmat(tEnd, 4, 1);
+if windowAdjusted && steadyGuarantee
+    note = repmat("moved to nearest steady operating run (see console)", 8, 1);
+elseif windowAdjusted
+    note = repmat("moved to nearest operating run; NOT steady per mode mask (see console)", 8, 1);
+elseif ~steadyGuarantee
+    note = repmat("default window; NOT steady per mode mask (no steady operating run)", 8, 1);
+else
+    note = repmat("default window", 8, 1);
+end
 
 report = table( ...
     scenario, outputFile, channel, ...
-    baselineMedian, targetValue, amplitude, ...
+    baselineMedian, targetValue, ampAll, ...
     plateauMin, plateauMedian, plateauMax, ...
-    rowRampStart, rowRampEnd, rowEventEnd);
+    rowRampStart, rowRampEnd, rowEventEnd, windowMoved, note, ...
+    'VariableNames', { ...
+    'scenario', 'outputFile', 'channel', ...
+    'baselineMedian', 'targetValue', 'amplitude', ...
+    'plateauMin', 'plateauMedian', 'plateauMax', ...
+    'rowRampStart', 'rowRampEnd', 'rowEventEnd', ...
+    'windowAdjusted', 'note'});
 
 writetable(report, ...
     fullfile(resultsDir, 'fault_injection_report.csv'));
 
 save(fullfile(resultsDir, 'fault_injection_report.mat'), ...
-    'report', 'refRows', 't0', 't1', 'tEnd', ...
-    'ampE', 'ampM', 'ampB', 'ampC');
+    'report', 'refRows', 't0', 't1', 'tEnd', 'windowAdjusted', ...
+    'steadyGuarantee', ...
+    'ampE', 'ampM', 'ampB', 'ampC', 'ampD', ...
+    'ampG', 'ampH', 'ampI', 'maskOffset', 'minRunLen');
 
-%% Additional pressure-difference diagnostics
+%% Pressure-difference diagnostics
 
-dp1Base = median(X0(refRows, D) - X0(refRows, E));
-dp1Fault = median(X1(plateauRows, D) - X1(plateauRows, E));
+dFE_base  = median(X0(refRows, F) - X0(refRows, E));
+dFE_fault = median(X1(plateauRows, F) - X1(plateauRows, E));
+
+dDE_base  = median(X0(refRows, D) - X0(refRows, E));
+dDE_fault = median(X1(plateauRows, D) - X1(plateauRows, E));
+
+dBC_base  = median(X0(refRows, B) - X0(refRows, C));
+dBC_fault = median(X2(plateauRows, B) - X2(plateauRows, C));
+
+dGH_base  = median(X0(refRows, G) - X0(refRows, H));
+dGH_fault = median(X2(plateauRows, G) - X2(plateauRows, H));
+
+dHI_base  = median(X0(refRows, H) - X0(refRows, I));
+dHI_fault = median(X2(plateauRows, H) - X2(plateauRows, I));
 
 fprintf('\nFault copies created:\n');
 fprintf('  %s\n', fault1File);
 fprintf('  %s\n', fault2File);
 
 fprintf('\nFault 1 amplitudes:\n');
-fprintf('  A_E = %.6f bar\n', ampE);
-fprintf('  A_M = %.6f archive units\n', ampM);
-fprintf('  D-E: baseline median %.6f, fault plateau median %.6f bar\n', ...
-    dp1Base, dp1Fault);
+fprintf('  A_E = %.6f bar (E -> 1 bar)\n', ampE);
+fprintf('  A_M = %.6f archive units (M -> 7)\n', ampM);
+fprintf('  F unchanged (E''s delta would drive F below its physical range)\n');
+fprintf('  F-E: baseline %.6f, fault plateau %.6f (|diff| = %.3e)\n', ...
+    dFE_base, dFE_fault, abs(dFE_base - dFE_fault));
+fprintf('  D-E: baseline %.6f, fault plateau %.6f bar (D unchanged)\n', ...
+    dDE_base, dDE_fault);
 
 fprintf('\nFault 2 amplitudes:\n');
-fprintf('  A_B = %.6f bar\n', ampB);
-fprintf('  A_C = %.6f bar\n', ampC);
+fprintf('  A_B = A_C = %.6f bar (common shift, ~10%% of baseline)\n', ampB);
+fprintf('  A_D = %.6f (~10%% of its baseline)\n', ampD);
+fprintf('  A_G = A_H = A_I = %.6f (common shift, ~20%% of baseline)\n', ampG);
+fprintf('  B-C: baseline %.6f, fault plateau %.6f (|diff| = %.3e)\n', ...
+    dBC_base, dBC_fault, abs(dBC_base - dBC_fault));
+fprintf('  G-H: baseline %.6f, fault plateau %.6f (|diff| = %.3e)\n', ...
+    dGH_base, dGH_fault, abs(dGH_base - dGH_fault));
+fprintf('  H-I: baseline %.6f, fault plateau %.6f (|diff| = %.3e)\n', ...
+    dHI_base, dHI_fault, abs(dHI_base - dHI_fault));
 
 fprintf('\nAudit report:\n%s\n', ...
     fullfile(resultsDir, 'fault_injection_report.csv'));
 
 disp(report);
 
+end
+
+
+function bestStart = findBestRun(ok, offset, refEnd, target, minLen)
+% FINDBESTRUN Starting source row of the qualifying run nearest to TARGET.
+%   ok     - logical vector; each maximal run of consecutive true values
+%            is a candidate
+%   offset - source row of ok-index i is i + offset (0 when ok is already
+%            indexed by source row)
+%   refEnd - the scenario must not overlap the reference rows: the
+%            candidate start is clamped to refEnd + 1
+%   target - preferred starting source row; distance is minimised
+%   minLen - the run must provide at least minLen samples from the
+%            candidate start onwards
+%
+%   A run may begin before refEnd; it is then clamped so the scenario
+%   starts right after the reference rows.
+
+bestStart = [];
+bestDist  = inf;
+
+n  = numel(ok);
+d  = [true; diff(ok) ~= 0];
+rs = find(d);
+re = [rs(2:end) - 1; n];
+
+for k = 1:numel(rs)
+    if ~ok(rs(k)) || re(k) - rs(k) + 1 < minLen
+        continue;
+    end
+
+    srcStart = rs(k) + offset;
+    srcEnd   = re(k) + offset;
+
+    candStart = max(srcStart, refEnd + 1);
+    if srcEnd - candStart + 1 < minLen
+        continue;
+    end
+
+    dist = abs(candStart - target);
+    if dist < bestDist || (dist == bestDist && ~isempty(bestStart) && ...
+            candStart > bestStart)
+        bestDist  = dist;
+        bestStart = candStart;
+    end
+end
 end
 
 

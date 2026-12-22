@@ -13,12 +13,10 @@ function [modeId, modeInfo] = s04_mode_mask(Tm, cfg)
 %       1. Robust smoothing of the level (moving median + moving mean).
 %       2. Local trend = slope of the least-squares line inside a sliding
 %          window centered at the current sample, level units per minute.
-%          For a centered window E[t] = i and Var(t) = (w^2-1)/12, so the
-%          slope is (E[t*x] - i*E[x]) / ((w^2-1)/12).
 %       3. Asymmetric/hysteresis thresholds:
 %            fall:  enter at -thrFall, exit at -thrFallExit (soft)
 %            rise:  enter at +thrRiseSlow (catches slow ramps), exit at
-%                   +thrRiseExit; a fast sub-run (> thrRiseFast) inside a
+%                   +thrRiseSlow; fast sub-run (> thrRiseFast) inside a
 %                   rise keeps the whole run labelled rise.
 %          sigma is the robust MAD scale of the trend over the record.
 %       4. Morphological cleanup: short gaps inside one mode are closed,
@@ -35,7 +33,9 @@ function [modeId, modeInfo] = s04_mode_mask(Tm, cfg)
 %       modeId   - n x 1 vector of mode ids per source observation.
 %       modeInfo - struct with thresholds, per-mode statistics, the summary
 %                  table (modeInfo.summary) and per-mode data tables
-%                  (modeInfo.Tmode, one table per mode).
+%                  (modeInfo.Tmode, one table per mode). Each Tmode{m}
+%                  contains all 13 source columns plus modeId, slopePerMin
+%                  and sourceRow (original Excel row number).
 
 %% --- Level signal (column A) ---
 n = height(Tm);
@@ -120,6 +120,12 @@ modeId = closeShortGaps(modeId, m3.closeGap);
 modeId = mergeShortRuns(modeId, m3.minRun);
 modeId(bad) = 0;   % invalid observations stay invalid
 
+%% --- Source Excel row numbers (1-based, including header offset) ---
+% cfg.startSample is the first numeric data row in the Excel sheet.
+% Observation i (1-based within retained data) corresponds to Excel row
+% cfg.startSample + i - 1.
+sourceRow = (cfg.startSample + (0:n-1)).';
+
 %% --- Per-mode statistics, combined tables, summary table ---
 ids = m3.ids;
 names = m3.names;
@@ -132,6 +138,7 @@ for m = 1:numel(ids)
     TmMode = Tm(sel, :);
     TmMode.modeId = repmat(ids(m), nSel, 1);
     TmMode.slopePerMin = slopePerMin(sel);
+    TmMode.sourceRow = sourceRow(sel);
     Tmode{m} = TmMode;
 
     idxOn = find(sel);
@@ -183,6 +190,7 @@ modeInfo.smoothWin = m3.smoothWin;
 modeInfo.derivWin = m3.derivWin;
 modeInfo.summary = summary;
 modeInfo.Tmode = Tmode;
+modeInfo.sourceRow = sourceRow;   % n x 1, original Excel row per observation
 
 %% --- Report ---
 fprintf('\n=== Stage 4: three-mode segmentation of %s (method = %s) ===\n', lvlName, method);
@@ -207,12 +215,20 @@ if ~isfolder(cfg.resultsDir)
 end
 writetable(summary, fullfile(cfg.resultsDir, 'mode_summary.csv'));
 
+% Save per-mode tables as separate CSV files (all 13 columns + modeId + slopePerMin + sourceRow)
+for m = 1:numel(ids)
+    if ~isempty(Tmode{m})
+        fname = sprintf('mode_%d_%s.csv', ids(m), names{m});
+        writetable(Tmode{m}, fullfile(cfg.resultsDir, fname));
+    end
+end
+
 S.modeId = modeId;
 S.modeInfo = modeInfo;
 S.cacheVersion = cfg.cacheVersion;
 save(fullfile(cfg.resultsDir, 'stage_04.mat'), '-struct', 'S');
 
-save(fullfile(cfg.resultsDir, 'mode_tables.mat'), 'Tmode', 'names', 'ids', 'modeId', 'slopePerMin');
+save(fullfile(cfg.resultsDir, 'mode_tables.mat'), 'Tmode', 'names', 'ids', 'modeId', 'slopePerMin', 'sourceRow');
 
 %% --- Visualization: level vs observation index, colored by mode ---
 colors = [0.15 0.60 0.15; 0.85 0.10 0.10; 0.10 0.35 0.85]; % steady, rise, fall
