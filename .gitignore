@@ -1,0 +1,35 @@
+# MATLAB generated files
+*.asv
+*.m~
+*.mex*
+*.p
+*.slxc
+slprj/
+sldv_output/
+codegen/
+
+# MATLAB pipeline results
+/results/
+*.mat
+*.fig
+
+# MATLAB temporary and editor files
+~$*
+*.tmp
+*.bak
+*.backup
+*.lnk
+
+# Data and output archives
+*.rar
+*.zip
+*.7z
+*.tar
+*.gz
+
+# IDE and OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini

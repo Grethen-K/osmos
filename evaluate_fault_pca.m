@@ -7,14 +7,14 @@ function summary = evaluate_fault_pca(faultKey)
 %   summary = evaluate_fault_pca('membrane')
 %   summary = evaluate_fault_pca('low_feed')
 %
-% Pipeline already built clean per-mode PCA models and validated thresholds.
+% Pipeline already built clean per-mode PCA models and theoretical limits.
 % This script is the core task of the project:
 %   1. load one (or both) fault workbooks from data/;
 %   2. take the retained block starting at cfg.startSample (fault lives
 %      near rows 4110:4209);
 %   3. identify the operating mode of the fault window via stage_04.mat;
 %   4. load THAT mode's PCA model (stage_09_<label>.mat) and its
-%      validated control limits (stage_10_<label>.mat);
+%      Fisher/Jackson-Mudholkar limits (stage_10_<label>.mat);
 %   5. scale with the mode's train centre/scale, project, compute T2 and Q;
 %   6. detect the fault segment itself as the longest run where
 %        T2 > UCL(T2)  OR  Q > UCL(Q)  (length >= minSegLen);
@@ -54,7 +54,7 @@ else
     sel = resolveFaultKey(faultKey, faultCatalog);
 end
 
-alpha     = 0.99;   % only used if a limit is missing from stage_10
+alpha     = cfg.thrPercentile / 100;  % confidence level saved in the report
 minSegLen = 10;     % minimum consecutive alarm points accepted as event
 tolDiff   = 1e-6;   % relative tolerance when locating injected rows
 
@@ -65,6 +65,7 @@ end
 X0 = readmatrix(sourceFile, 'Sheet', cfg.sheetName);
 [nRows, nCols] = size(X0);
 retainedRows = (cfg.startSample:nRows).';          % rows the pipeline keeps
+fullRetainedRows = retainedRows;
 nRetained    = numel(retainedRows);
 
 % PCA feature columns (pressures + conductivity; levels excluded)
@@ -116,14 +117,35 @@ for k = 1:numel(sel)
     end
 
     Xf = readmatrix(fFile, 'Sheet', cfg.sheetName);
-    if ~isequal(size(Xf), [nRows nCols])
+    shortScenario = size(Xf, 1) ~= nRows;
+    retainedRows = fullRetainedRows;
+    if shortScenario
+        metaFile = fullfile(resultsDir, 'fault_injection_report.mat');
+        if ~isfile(metaFile)
+            error('FaultPca:NoScenarioMetadata', 'Generate the short scenario with make_fault_copies first.');
+        end
+        meta = load(metaFile, 'outputRows', 'nRamp', 'nPersist');
+        if ~isfield(meta, 'outputRows') || ~isfield(meta, 'nRamp') || ...
+                ~isfield(meta, 'nPersist') || ...
+                ~isequal(size(Xf), [numel(meta.outputRows) nCols]) || ...
+                numel(meta.outputRows) ~= meta.nRamp + meta.nPersist
+            error('FaultPca:ScenarioSize', 'Short workbook does not match the scenario metadata.');
+        end
+        retainedRows = meta.outputRows(:);
+        if any(retainedRows < cfg.startSample | retainedRows > nRows) || any(diff(retainedRows) ~= 1)
+            error('FaultPca:ScenarioRows', 'Invalid source row mapping.');
+        end
+        % The short workbook contains exactly the monitored interval.
+        diffRows = retainedRows;
+        Xmonitor = Xf;
+    elseif ~isequal(size(Xf), [nRows nCols])
         error('FaultPca:SizeMismatch', ...
             '%s size %dx%d, expected %dx%d.', fFile, size(Xf,1), size(Xf,2), nRows, nCols);
+    else
+        delta = abs(Xf - X0) > tolDiff .* max(1, abs(X0));
+        diffRows = find(any(delta, 2));
+        Xmonitor = Xf(retainedRows, :);
     end
-
-    % --- locate injected rows (difference vs clean) ---
-    delta    = abs(Xf - X0) > tolDiff .* max(1, abs(X0));
-    diffRows = find(any(delta, 2));
     if isempty(diffRows)
         warning('FaultPca:NoChanges', '%s identical to source; skipping.', fName);
         continue;
@@ -151,13 +173,13 @@ for k = 1:numel(sel)
     fprintf('Segment mode: id = %d (%s) [%s].\n', modeSel, modeLabel, modeHow);
 
     % --- load mode-specific PCA model + thresholds ---
-    [pm, thr] = loadModeModel(resultsDir, modeLabel, pcaCols, X0, retainedRows, alpha);
+    [pm, thr] = loadModeModel(resultsDir, modeLabel, pcaCols, X0, retainedRows);
     fprintf('Model: %d channels, k=%d PCs. Limits: T2=%.4g  Q=%.4g (%s).\n', ...
         numel(pm.vars), pm.A, thr.T2, thr.Q, thr.source);
 
     % --- scale & project (retained block only) ---
-    Z0 = (X0(retainedRows, pm.vars) - pm.mu) ./ pm.sd;
-    Zf = (Xf(retainedRows, pm.vars) - pm.mu) ./ pm.sd;
+    Z0 = (X0(retainedRows, pm.vars) - pm.mu) ./ pm.sd - pm.muPca;
+    Zf = (Xmonitor(:, pm.vars) - pm.mu) ./ pm.sd - pm.muPca;
 
     [T2_0, Q0]        = pcaStats(Z0, pm.P, pm.lambda);
     [T2f,  Qf, Tf, Ef] = pcaStats(Zf, pm.P, pm.lambda);
@@ -167,9 +189,22 @@ for k = 1:numel(sel)
 
     % --- detect fault segment by control-limit exceedance ---
     alarm  = (T2f > limT2) | (Qf > limQ);
-    segRet = detectSegment(alarm, minSegLen);      % indices into retainedRows
-    segBasis = "T2/Q exceedance";
-    if isempty(segRet)
+    if shortScenario
+        [persistentAlarm, events] = persistenceRule(alarm, cfg, retainedRows);
+        if any(persistentAlarm)
+            segRet = events(1).start:events(1).end;
+            segBasis = "first persistent window";
+            delay = events(1).end - 1;
+        else
+            segRet = 1:numel(retainedRows);
+            segBasis = "no persistent alarm; full window for contributions";
+            delay = NaN;
+        end
+    else
+        segRet = detectSegment(alarm, minSegLen);
+        segBasis = "T2/Q exceedance";
+    end
+    if ~shortScenario && isempty(segRet)
         segBasis = "diff-vs-clean fallback";
         warning('FaultPca:NoAlarmRun', ...
             ['No run of >= %d consecutive alarms; falling back to injected rows.'], ...
@@ -180,7 +215,9 @@ for k = 1:numel(sel)
 
     fracT2 = mean(T2f(segRet) > limT2);
     fracQ  = mean(Qf(segRet)  > limQ);
-    if fracT2 > 0.2 && fracQ > 0.2
+    if fracT2 == 0 && fracQ == 0
+        dominant = "none";
+    elseif fracT2 > 0.2 && fracQ > 0.2
         dominant = "T2+Q";
     elseif fracT2 >= fracQ
         dominant = "T2";
@@ -188,9 +225,11 @@ for k = 1:numel(sel)
         dominant = "Q";
     end
 
-    delay = segRows(1) - diffRows(1);
-    fprintf(['Detected segment: %d:%d (%d pts), delay vs injection = %+d pts.\n'], ...
-        segRows(1), segRows(end), numel(segRows), delay);
+    if ~shortScenario
+        delay = segRows(1) - diffRows(1);
+    end
+    fprintf('Analysis interval: %d:%d (%d pts), basis: %s; delay = %.4g pts.\n', ...
+        segRows(1), segRows(end), numel(segRows), segBasis, delay);
     fprintf('Inside segment: %.1f%% T2>UCL, %.1f%% Q>UCL (dominant: %s).\n', ...
         100*fracT2, 100*fracQ, dominant);
 
@@ -209,31 +248,45 @@ for k = 1:numel(sel)
     fprintf('Top Q  contributors: %s\n', strjoin(lab(ordQ(1:min(3,end))), ', '));
 
     % --- figures ---
+    if shortScenario
+        plotX = (0:numel(retainedRows)-1).' * cfg.dt;
+        xLabel = 'Time from scenario start, s';
+        plateauStart = meta.nRamp * cfg.dt;
+    else
+        plotX = retainedRows;
+        xLabel = 'Source row';
+    end
     fig = figure('Name', char(fName), 'NumberTitle', 'off', 'Position', [80 80 940 620]);
     subplot(2,1,1);
-    plot(retainedRows, T2f, 'Color', [0 0.45 0.74]); hold on;
+    plot(plotX, T2f, 'Color', [0 0.45 0.74]); hold on;
     yl = ylim;
-    ph = patch([segRows(1) segRows(end) segRows(end) segRows(1)], ...
+    if ~shortScenario || any(persistentAlarm)
+    ph = patch([plotX(segRet(1)) plotX(segRet(end)) plotX(segRet(end)) plotX(segRet(1))], ...
                [yl(1) yl(1) yl(2) yl(2)], [0.85 0.4 0.4], ...
                'FaceAlpha', 0.25, 'EdgeColor', 'none');
     uistack(ph, 'bottom');
+    end
     yline(limT2, '--r', 'UCL', 'LineWidth', 1.2);
     ylim(yl);
     title(sprintf('%s: T^2  (mode-%s PCA)', fName, modeLabel));
-    xlabel('source row'); ylabel('T^2');
-    xlim([retainedRows(1) retainedRows(end)]);
+    xlabel(xLabel); ylabel('T^2');
+    if shortScenario, xline(plateauStart, ':k', 'Plateau'); end
+    xlim([plotX(1) plotX(end)]);
 
     subplot(2,1,2);
-    plot(retainedRows, Qf, 'Color', [0.6 0.2 0.6]); hold on;
+    plot(plotX, Qf, 'Color', [0.6 0.2 0.6]); hold on;
     yl = ylim;
-    ph = patch([segRows(1) segRows(end) segRows(end) segRows(1)], ...
+    if ~shortScenario || any(persistentAlarm)
+    ph = patch([plotX(segRet(1)) plotX(segRet(end)) plotX(segRet(end)) plotX(segRet(1))], ...
                [yl(1) yl(1) yl(2) yl(2)], [0.85 0.4 0.4], ...
                'FaceAlpha', 0.25, 'EdgeColor', 'none');
     uistack(ph, 'bottom');
+    end
     yline(limQ, '--r', 'UCL', 'LineWidth', 1.2);
     ylim(yl);
-    title('Q (SPE)'); xlabel('source row'); ylabel('Q');
-    xlim([retainedRows(1) retainedRows(end)]);
+    title('Q (SPE)'); xlabel(xLabel); ylabel('Q');
+    if shortScenario, xline(plateauStart, ':k', 'Plateau'); end
+    xlim([plotX(1) plotX(end)]);
     exportgraphics(fig, fullfile(resultsDir, sprintf('fig_%s_T2Q.png', fName)), ...
                    'Resolution', 150);
 
@@ -331,7 +384,7 @@ end
 end
 
 
-function [pm, thr] = loadModeModel(resultsDir, modeLabel, pcaCols, X0, retainedRows, alpha)
+function [pm, thr] = loadModeModel(resultsDir, modeLabel, pcaCols, X0, retainedRows)
 % Load stage_09_<label>.mat and stage_10_<label>.mat for the given mode.
 
 mFile = fullfile(resultsDir, sprintf('stage_09_%s.mat', modeLabel));
@@ -374,25 +427,18 @@ else
     pm.muPca = zeros(1, size(pm.P, 1));
 end
 
-% Thresholds
-thr = struct('T2', [], 'Q', [], 'source', '');
-if isfile(tFile)
-    ST = load(tFile);
-    if isfield(ST, 'thr')
-        thr.T2     = ST.thr.T2;
-        thr.Q      = ST.thr.Q;
-        thr.source = sprintf('stage_10_%s (validated)', modeLabel);
-    end
+% Require limits generated by the current theoretical calculation.
+if ~isfile(tFile)
+    error('FaultPca:NoLimits', 'Run main to generate %s.', tFile);
 end
-if isempty(thr.T2) || isempty(thr.Q)
-    % empirical fallback on clean data projected by this model
-    Zc = (X0(retainedRows, pm.vars) - pm.mu) ./ pm.sd;
-    Zc = Zc - pm.muPca;
-    [T2c, Qc] = pcaStats(Zc, pm.P, pm.lambda);
-    if isempty(thr.T2), thr.T2 = quantile(T2c, alpha); end
-    if isempty(thr.Q),  thr.Q  = quantile(Qc,  alpha); end
-    thr.source = sprintf('empirical %.0f%% of clean data', 100*alpha);
+ST = load(tFile, 'thr');
+if ~isfield(ST, 'thr') || ~isfield(ST.thr, 'method') || ...
+        ~strcmp(ST.thr.method, 'Fisher + Jackson-Mudholkar') || ...
+        ~isfield(m, 'nTrain') || ST.thr.nTrain ~= m.nTrain || ST.thr.k ~= m.k
+    error('FaultPca:OldLimits', 'Rerun main to generate matching Fisher/Jackson-Mudholkar limits.');
 end
+thr = ST.thr;
+thr.source = sprintf('stage_10_%s (Fisher/Jackson-Mudholkar)', modeLabel);
 end
 
 

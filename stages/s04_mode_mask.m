@@ -126,6 +126,35 @@ modeId(bad) = 0;   % invalid observations stay invalid
 % cfg.startSample + i - 1.
 sourceRow = (cfg.startSample + (0:n-1)).';
 
+% --- Trim mode boundaries to remove transition artifacts ---
+trimK = 3;  % число точек для удаления с каждой границы (настройте: 2-5)
+
+if trimK > 0
+    modeIdTrim = modeId;  % копия для модификации
+    
+    % Находим границы режимов
+    d = [true; diff(modeId) ~= 0];
+    rs = find(d);  % начала участков
+    re = [rs(2:end)-1; n];  % концы участков
+    
+    for i = 1:numel(rs)
+        if modeId(rs(i)) == 0  % пропускаем invalid
+            continue;
+        end
+        segLen = re(i) - rs(i) + 1;
+        if segLen > 2*trimK  % защита от слишком коротких участков
+            % Помечаем граничные точки как invalid (0)
+            modeIdTrim(rs(i):rs(i)+trimK-1) = 0;
+            modeIdTrim(re(i)-trimK+1:re(i)) = 0;
+        end
+    end
+    
+    % Обновляем modeId
+    modeId = modeIdTrim;
+    
+    fprintf('Boundary trimming: removed %d samples from each mode edge.\n', trimK);
+end
+
 %% --- Per-mode statistics, combined tables, summary table ---
 ids = m3.ids;
 names = m3.names;

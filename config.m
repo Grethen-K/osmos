@@ -43,7 +43,7 @@ cfg.dtTolerance  = 0.05;     % Reserved for data with real timestamps
 cfg.winLen       = 1;        % Compatibility only; raw samples are retained
 cfg.maxWindows   = inf;      % Compatibility only; no aggregation is performed
 cfg.maxBadFrac   = 0.5;      % Compatibility only; no windows are discarded
-cfg.cacheVersion = 6;        % Bump: three-mode segmentation + per-mode PCA
+cfg.cacheVersion = 8;        % Two-block split: train+validation / test
 
 %% Quality flags
 cfg.flag.kernelConst = 8;
@@ -88,7 +88,7 @@ cfg.tempCol   = [];
 cfg.alphaCond = 0.02;
 
 %% Chronological split (applied inside the rows of each mode)
-cfg.splitRatio = [0.60 0.20 0.20];
+cfg.splitRatio = [0.70, 0.30];  % train + validation / test fractions
 
 %% Standardization
 cfg.sigmaEps = 1e-12;
@@ -100,9 +100,9 @@ cfg.resultsDir = 'results';
 cfg.pca.varExplained = 0.95;
 cfg.pca.recTol       = 0.02;
 
-%% Empirical control limits
-cfg.thrPercentile = 99;
-cfg.minValN       = 200;
+%% Theoretical control limits
+cfg.thrPercentile = 99;     % Confidence level in percent
+cfg.minTrainN     = 200;    % Warning threshold for reference block size
 
 %% Persistence rule
 cfg.persist.win      = ceil(5 * 60 / cfg.dt); % Five-minute window

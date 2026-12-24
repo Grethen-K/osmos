@@ -9,15 +9,13 @@ function report = make_fault_copies()
 %   its physical range (see cfg.physRange, column F = [0, 0.472]).
 %
 % Fault 2 - insufficient raw-water supply (1-5000_fault2_low_feed.xlsx):
-%   B,C  : decrease by ~10% of the baseline on a COMMON absolute shift, so
-%          dP_BC = B - C is preserved exactly at every time step;
-%   D    : decreases by ~10% of its own baseline;
-%   G,H,I: decrease by ~20% of the baseline on a COMMON absolute shift,
-%          so all pairwise differences in the pressure cascade
-%          (G-H, H-I, G-I) are preserved.
+%   B,C,D: decrease by 30% of each channel's reference median;
+%   G,H,I: decrease by 60% of each channel's reference median;
+%   J,K  : decrease by 90% of each channel's reference median.
 %
-% The fault event lasts ~100 points (80-point linear ramp + 20-point
-% plateau, plateau length = cfg.persist.win). The scenario window must be
+% Each output contains 100 ramp samples and 20 plateau samples (120 x 13).
+% The plateau repeats the final ramp row for all 13 channels.
+% The scenario window must be
 % OPERATING (unit pressurised: B,C > 0.5 bar; D,E > 2 bar) and, whenever
 % the mode mask is available, entirely inside one steady mode (id = 1).
 % The mask is read from stage_04.mat; in the current pipeline modeId covers
@@ -89,6 +87,8 @@ F = 6;
 G = 7;
 H = 8;
 I = 9;
+J = 10;
+K = 11;
 M = 13;
 
 %% Operating-state guard (indexed by source row)
@@ -142,23 +142,29 @@ end
 
 nRetained  = nRows - cfg.startSample + 1;   % 4551 in the current pipeline
 nTrainTime = floor(cfg.splitRatio(1) * nRetained);
-nValTime   = floor(cfg.splitRatio(2) * nRetained);
 
 % Original workbook row number, not the retained-table index.
-testStart = cfg.startSample + nTrainTime + nValTime;
+% Approximate test start on the full record; PCA splits within each mode.
+testStart = cfg.startSample + nTrainTime;
 
 fprintf('Test block starts at source row %d.\n', testStart);
 
-%% Scenario window: ~100 points (80-point ramp + 20-point plateau)
+%% Scenario window: 100-point ramp + 20-point plateau
 
-nPersist  = cfg.persist.win;          % plateau = 20 points (5 minutes)
-nEvent    = 100;                      % total event length, points
-nRamp     = nEvent - nPersist;        % 80 points
+nRamp     = 100;
+nPersist  = 20;                       % Set to 30 for a 450 s plateau
+nEvent    = nRamp + nPersist;
 minRunLen = nEvent;                   % required steady-run length; set to
                                       % 287 here if a longer guard run
                                       % is required by the supervisor
 
-refRows      = testStart:(testStart + nPersist - 1);  % 4090:4109
+% The global split boundary can fall during a stop. Select an operating
+% reference window before placing the scenario.
+refStart = findBestRun(opOK, 0, testStart - 1, testStart, 20);
+if isempty(refStart)
+    error('FaultInjection:NoReferenceRun', 'No operating reference window after the split.');
+end
+refRows      = refStart:(refStart + 20 - 1);
 t0_default   = refRows(end) + 1;                      % 4110
 tEnd_default = t0_default + nEvent - 1;               % 4209
 t1_default   = tEnd_default - nPersist;               % 4189
@@ -263,7 +269,7 @@ else
 end
 
 plateauRows = (t1 + 1):tEnd;
-workRows    = refRows(1):tEnd;
+workRows    = [refRows, t0:tEnd];
 
 fprintf('Reference rows: %d:%d\n', refRows(1), refRows(end));
 fprintf('Linear ramp:    %d:%d (%d points)\n', t0, t1, t1 - t0 + 1);
@@ -322,22 +328,18 @@ ampE = targetE - refMed(E);
 ampM = targetM - refMed(M);
 
 % --- Fault 2: insufficient feed ---
-% B and C share ONE absolute shift equal to 10% of the SMALLER baseline,
-% so dP_BC = B - C is preserved exactly and neither channel drops
-% deeper than 10% of its own level.
-shiftBC = -0.10 * min(refMed(B), refMed(C));
-ampB = shiftBC;
-ampC = shiftBC;
-
-% D drops by ~10% of its own baseline.
-ampD = -0.10 * refMed(D);
-
-% G, H, I share ONE absolute shift equal to 20% of the SMALLEST baseline,
-% so all pairwise differences (G-H, H-I, G-I) are preserved.
-shiftGHI = -0.20 * min([refMed(G), refMed(H), refMed(I)]);
-ampG = shiftGHI;
-ampH = shiftGHI;
-ampI = shiftGHI;
+% Synthetic drops relative to each channel's own reference median.
+dropBCD = 0.30;
+dropGHI = 0.60;
+dropJK  = 0.90;
+ampB = -dropBCD * refMed(B);
+ampC = -dropBCD * refMed(C);
+ampD = -dropBCD * refMed(D);
+ampG = -dropGHI * refMed(G);
+ampH = -dropGHI * refMed(H);
+ampI = -dropGHI * refMed(I);
+ampJ = -dropJK * refMed(J);
+ampK = -dropJK * refMed(K);
 
 %% Fault copy 1: first-stage membrane fouling
 
@@ -356,66 +358,71 @@ X2(:, D) = X0(:, D) + ampD .* r;
 X2(:, G) = X0(:, G) + ampG .* r;
 X2(:, H) = X0(:, H) + ampH .* r;
 X2(:, I) = X0(:, I) + ampI .* r;
+X2(:, J) = X0(:, J) + ampJ .* r;
+X2(:, K) = X0(:, K) + ampK .* r;
 
 %% Verify that only permitted cells changed
 
 verifyChanges(X0, X1, [E M], t0, tEnd, 'Fault 1');
-verifyChanges(X0, X2, [B C D G H I], t0, tEnd, 'Fault 2');
+verifyChanges(X0, X2, [B C D G H I J K], t0, tEnd, 'Fault 2');
 
 % Check configured physical limits for all modified channels.
 checkPhysicalRange(X1, cfg, [E M], 'Fault 1');
-checkPhysicalRange(X2, cfg, [B C D G H I], 'Fault 2');
+checkPhysicalRange(X2, cfg, [B C D G H I J K], 'Fault 2');
 
-%% Write copies; preserve the original workbook
+%% Write only the ramp and plateau, without trailing source observations
+outputRows = (t0:tEnd).';
+Y1 = X1(outputRows, :);
+Y2 = X2(outputRows, :);
+Y1(nRamp+1:end, :) = repmat(Y1(nRamp, :), nPersist, 1);
+Y2(nRamp+1:end, :) = repmat(Y2(nRamp, :), nPersist, 1);
+assert(isequal(size(Y1), [nEvent cfg.nCols]));
+assert(isequal(size(Y2), [nEvent cfg.nCols]));
 
-copyfile(sourceFile, fault1File, 'f');
-writematrix(X1, fault1File, ...
-    'Sheet', cfg.sheetName, 'Range', 'A1');
-
-copyfile(sourceFile, fault2File, 'f');
-writematrix(X2, fault2File, ...
-    'Sheet', cfg.sheetName, 'Range', 'A1');
+% Fresh workbooks prevent old rows from remaining in the output files.
+writeShortWorkbook(Y1, fault1File);
+writeShortWorkbook(Y2, fault2File);
 
 %% Build an audit report
 
-cols   = [E M B C D G H I];
-Xs     = {X1, X1, X2, X2, X2, X2, X2, X2};
-ampAll = [ampE; ampM; ampB; ampC; ampD; ampG; ampH; ampI];
+cols   = [E M B C D G H I J K];
+Xs     = [{Y1, Y1}, repmat({Y2}, 1, 8)];
+ampAll = [ampE; ampM; ampB; ampC; ampD; ampG; ampH; ampI; ampJ; ampK];
 
 scenario = [repmat("Fault 1: membrane fouling", 2, 1); ...
-            repmat("Fault 2: insufficient feed", 6, 1)];
+            repmat("Fault 2: insufficient feed", 8, 1)];
 
 outputFile = [repmat(string(fault1File), 2, 1); ...
-              repmat(string(fault2File), 6, 1)];
+              repmat(string(fault2File), 8, 1)];
 
-channel = ["E"; "M"; "B"; "C"; "D"; "G"; "H"; "I"];
+channel = ["E"; "M"; "B"; "C"; "D"; "G"; "H"; "I"; "J"; "K"];
 
 baselineMedian = refMed(cols).';
 targetValue    = baselineMedian + ampAll;
 
-plateauMin    = zeros(8, 1);
-plateauMedian = zeros(8, 1);
-plateauMax    = zeros(8, 1);
-for k = 1:8
-    v = Xs{k}(plateauRows, cols(k));
+plateauMin    = zeros(numel(cols), 1);
+plateauMedian = zeros(numel(cols), 1);
+plateauMax    = zeros(numel(cols), 1);
+for k = 1:numel(cols)
+    v = Xs{k}(nRamp+1:end, cols(k));
     plateauMin(k)    = min(v);
     plateauMedian(k) = median(v);
     plateauMax(k)    = max(v);
 end
 
-rowRampStart = repmat(t0, 8, 1);
-rowRampEnd   = repmat(t1, 8, 1);
-rowEventEnd  = repmat(tEnd, 8, 1);
-windowMoved  = repmat(windowAdjusted, 8, 1);
+rowRampStart = repmat(t0, numel(cols), 1);
+rowRampEnd   = repmat(t1, numel(cols), 1);
+rowEventEnd  = repmat(tEnd, numel(cols), 1);
+windowMoved  = repmat(windowAdjusted, numel(cols), 1);
 
 if windowAdjusted && steadyGuarantee
-    note = repmat("moved to nearest steady operating run (see console)", 8, 1);
+    note = repmat("moved to nearest steady operating run (see console)", numel(cols), 1);
 elseif windowAdjusted
-    note = repmat("moved to nearest operating run; NOT steady per mode mask (see console)", 8, 1);
+    note = repmat("moved to nearest operating run; NOT steady per mode mask (see console)", numel(cols), 1);
 elseif ~steadyGuarantee
-    note = repmat("default window; NOT steady per mode mask (no steady operating run)", 8, 1);
+    note = repmat("default window; NOT steady per mode mask (no steady operating run)", numel(cols), 1);
 else
-    note = repmat("default window", 8, 1);
+    note = repmat("default window", numel(cols), 1);
 end
 
 report = table( ...
@@ -435,26 +442,26 @@ writetable(report, ...
 
 save(fullfile(resultsDir, 'fault_injection_report.mat'), ...
     'report', 'refRows', 't0', 't1', 'tEnd', 'windowAdjusted', ...
-    'steadyGuarantee', ...
+    'steadyGuarantee', 'nRamp', 'nPersist', 'outputRows', ...
     'ampE', 'ampM', 'ampB', 'ampC', 'ampD', ...
-    'ampG', 'ampH', 'ampI', 'maskOffset', 'minRunLen');
+    'ampG', 'ampH', 'ampI', 'ampJ', 'ampK', 'maskOffset', 'minRunLen');
 
 %% Pressure-difference diagnostics
 
 dFE_base  = median(X0(refRows, F) - X0(refRows, E));
-dFE_fault = median(X1(plateauRows, F) - X1(plateauRows, E));
+dFE_fault = median(Y1(nRamp+1:end, F) - Y1(nRamp+1:end, E));
 
 dDE_base  = median(X0(refRows, D) - X0(refRows, E));
-dDE_fault = median(X1(plateauRows, D) - X1(plateauRows, E));
+dDE_fault = median(Y1(nRamp+1:end, D) - Y1(nRamp+1:end, E));
 
 dBC_base  = median(X0(refRows, B) - X0(refRows, C));
-dBC_fault = median(X2(plateauRows, B) - X2(plateauRows, C));
+dBC_fault = median(Y2(nRamp+1:end, B) - Y2(nRamp+1:end, C));
 
 dGH_base  = median(X0(refRows, G) - X0(refRows, H));
-dGH_fault = median(X2(plateauRows, G) - X2(plateauRows, H));
+dGH_fault = median(Y2(nRamp+1:end, G) - Y2(nRamp+1:end, H));
 
 dHI_base  = median(X0(refRows, H) - X0(refRows, I));
-dHI_fault = median(X2(plateauRows, H) - X2(plateauRows, I));
+dHI_fault = median(Y2(nRamp+1:end, H) - Y2(nRamp+1:end, I));
 
 fprintf('\nFault copies created:\n');
 fprintf('  %s\n', fault1File);
@@ -470,9 +477,9 @@ fprintf('  D-E: baseline %.6f, fault plateau %.6f bar (D unchanged)\n', ...
     dDE_base, dDE_fault);
 
 fprintf('\nFault 2 amplitudes:\n');
-fprintf('  A_B = A_C = %.6f bar (common shift, ~10%% of baseline)\n', ampB);
-fprintf('  A_D = %.6f (~10%% of its baseline)\n', ampD);
-fprintf('  A_G = A_H = A_I = %.6f (common shift, ~20%% of baseline)\n', ampG);
+fprintf('  B, C, D (%.0f%%): %.6f, %.6f, %.6f bar\n', 100*dropBCD, ampB, ampC, ampD);
+fprintf('  G, H, I (%.0f%%): %.6f, %.6f, %.6f bar\n', 100*dropGHI, ampG, ampH, ampI);
+fprintf('  J, K (%.0f%%): %.6f, %.6f bar\n', 100*dropJK, ampJ, ampK);
 fprintf('  B-C: baseline %.6f, fault plateau %.6f (|diff| = %.3e)\n', ...
     dBC_base, dBC_fault, abs(dBC_base - dBC_fault));
 fprintf('  G-H: baseline %.6f, fault plateau %.6f (|diff| = %.3e)\n', ...
@@ -575,4 +582,21 @@ for j = cols
     end
 end
 
+end
+
+function writeShortWorkbook(Y, destination)
+% Create a fresh workbook so no old rows survive from a previous run.
+temporaryFile = [tempname(fileparts(destination)) '.xlsx'];
+cleanup = onCleanup(@() removeTemporaryWorkbook(temporaryFile));
+writematrix(Y, temporaryFile, 'Sheet', 1, 'Range', 'A1');
+[ok, message] = movefile(temporaryFile, destination, 'f');
+if ~ok
+    error('FaultInjection:WriteFailed', '%s', message);
+end
+end
+
+function removeTemporaryWorkbook(path)
+if isfile(path)
+    delete(path);
+end
 end

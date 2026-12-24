@@ -1,4 +1,4 @@
-function [Ztrain, Zval, Ztest, scaleParams] = s08_standardization(X_norm, split, cfg, modeLabel)
+function [Ztrain, Ztest, scaleParams] = s08_standardization(X_norm, split, cfg, modeLabel)
 % S08_STANDARDIZATION Scale all partitions of one mode using its train statistics.
 
 if nargin < 4 || isempty(modeLabel)
@@ -24,7 +24,6 @@ if any(zeroSigma)
 end
 
 Ztrain = (X_norm(split.idxTrain, :) - mu) ./ sigma;
-Zval = (X_norm(split.idxVal, :) - mu) ./ sigma;
 Ztest = (X_norm(split.idxTest, :) - mu) ./ sigma;
 
 scaleParams.mu = mu;
@@ -34,14 +33,13 @@ scaleParams.source = 'mode train only';
 scaleParams.modeLabel = modeLabel;
 
 fprintf('\n=== Stage 8 [%s]: standardization ===\n', modeLabel);
-fprintf('Train=%d, validation=%d, test=%d complete observations.\n', ...
-    split.nTrain, split.nVal, split.nTest);
+fprintf('Train+validation=%d, test=%d complete observations.\n', ...
+    split.nTrain, split.nTest);
 fprintf('Train mean=%.2e; mean feature SD=%.3f.\n', ...
     mean(mean(Ztrain, 1, 'omitnan'), 'omitnan'), ...
     mean(std(Ztrain, 0, 1, 'omitnan'), 'omitnan'));
 
 S.Ztrain = Ztrain;
-S.Zval = Zval;
 S.Ztest = Ztest;
 S.scaleParams = scaleParams;
 S.cacheVersion = cfg.cacheVersion;

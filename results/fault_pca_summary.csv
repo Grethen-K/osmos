@@ -1,2 +1,0 @@
-file,modelMode,modeLabel,modeHow,limitsHow,segStart,segEnd,segLen,segBasis,injectedStart,injectedEnd,delayPts,fracT2Exceed,fracQExceed,dominantStat,maxT2,uclT2,maxQ,uclQ
-fault2_low_feed,3,fall,modeId(mask),stage_10_fall (validated),4111,4209,99,diff-vs-clean fallback,4111,4209,0,0,0,T2,5.43721265365794,46.016023333048,0.422392262117119,1.95851079772491

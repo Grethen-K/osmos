@@ -16,7 +16,7 @@ function fin = s12_final_test(model, thr, cfg, split, modeLabel)
 % Those come from evaluate_fault_pca on the synthetic fault workbooks.
 %
 % Expected ranges on healthy test (soft guidelines):
-%   fracExcT2, fracExcQ   ~ (100-thrPercentile)/100   e.g. ~1% at 99th pct
+%   fracExcT2, fracExcQ   nominal upper-tail probability ~1% at 99% confidence
 %                         soft upper bound = 3 x nominal
 %   FAR_persist           ideally ~0, soft max 1% of test points
 %   nEvents               ideally 0,  soft max 2
@@ -173,7 +173,7 @@ writetable(Tmet, fullfile(cfg.resultsDir, ...
 fprintf('\n=== Stage 12 [%s]: frozen-model test (HEALTHY data) ===\n', modeLabel);
 fprintf('Valid test observations: %d  (block time %.2f h, exposure %.2f h).\n', ...
     nTest, fin.testBlockHours, fin.validSampleHours);
-fprintf('UCL: T2 = %.4g,  Q = %.4g  (%g-th pct of validation).\n', ...
+fprintf('UCL: T2 = %.4g,  Q = %.4g  (%g%% confidence).\n', ...
     thr.T2, thr.Q, pct);
 
 fprintf('\n-- Raw point-wise exceedances (before persistence) --\n');
@@ -199,7 +199,7 @@ fprintf(['Note: Precision / Recall / F1 are not defined on clean test data.\n', 
 if ~passRawT2 || ~passRawQ
     warning('s12:HighRawFAR', ...
         ['Mode %s: raw exceedance rate above soft limit. ', ...
-         'Check threshold percentile, mode segmentation, or data quality.'], ...
+        'Check confidence level, distribution assumptions, mode segmentation, or data quality.'], ...
         modeLabel);
 end
 if ~passPersist
