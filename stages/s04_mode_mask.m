@@ -6,36 +6,6 @@ function [modeId, modeInfo] = s04_mode_mask(Tm, cfg)
 %       2 = rise   (level increasing)
 %       3 = fall   (level decreasing)
 %       0 = unknown / invalid (missing level or undefined trend)
-%
-%   Algorithm (v3, two approaches selectable via cfg.mode3.method):
-%
-%     'slope' (default, approach A: soft fall + adaptive rise)
-%       1. Robust smoothing of the level (moving median + moving mean).
-%       2. Local trend = slope of the least-squares line inside a sliding
-%          window centered at the current sample, level units per minute.
-%       3. Asymmetric/hysteresis thresholds:
-%            fall:  enter at -thrFall, exit at -thrFallExit (soft)
-%            rise:  enter at +thrRiseSlow (catches slow ramps), exit at
-%                   +thrRiseSlow; fast sub-run (> thrRiseFast) inside a
-%                   rise keeps the whole run labelled rise.
-%          sigma is the robust MAD scale of the trend over the record.
-%       4. Morphological cleanup: short gaps inside one mode are closed,
-%          short runs are merged into their longer neighbours.
-%
-%     'band' (approach B: explicit steady corridor)
-%       Steady is defined as an explicit slope band
-%           steadyBand = [sMin, sMax]  (level units per minute).
-%       Everything below sMin -> fall, above sMax -> rise.
-%       The band is intersected with the sigma-based thresholds so that
-%       extreme noise still cannot create spurious modes.
-%
-%   Outputs:
-%       modeId   - n x 1 vector of mode ids per source observation.
-%       modeInfo - struct with thresholds, per-mode statistics, the summary
-%                  table (modeInfo.summary) and per-mode data tables
-%                  (modeInfo.Tmode, one table per mode). Each Tmode{m}
-%                  contains all 13 source columns plus modeId, slopePerMin
-%                  and sourceRow (original Excel row number).
 
 %% --- Level signal (column A) ---
 n = height(Tm);
@@ -51,10 +21,10 @@ xs = movmean(movmedian(x, [ks ks], 'omitnan'), [ks ks], 'omitnan');
 w = cfg.mode3.derivWin;
 kb = floor((w - 1) / 2);
 kf = ceil((w - 1) / 2);
-mx  = movmean(xs, [kb kf], 'omitnan');          % E[x]   inside the window
-mtx = movmean(xs .* idxAll, [kb kf], 'omitnan');% E[t*x] inside the window
-denom = (w * w - 1) / 12;                       % Var(t) of t = i-kb .. i+kf
-slope = (mtx - idxAll .* mx) / denom;           % E[t]=i for a centered window
+mx  = movmean(xs, [kb kf], 'omitnan');           % E[x]   inside the window
+mtx = movmean(xs .* idxAll, [kb kf], 'omitnan'); % E[t*x] inside the window
+denom = (w * w - 1) / 12;                        % Var(t) of t = i-kb .. i+kf
+slope = (mtx - idxAll .* mx) / denom;            % E[t]=i for a centered window
 slopePerMin = slope * 60 / cfg.dt;
 
 %% --- Robust slope scale ---
@@ -69,7 +39,6 @@ sigmaS = 1.4826 * median(abs(sValid - medS));
 m3 = cfg.mode3;
 if isfield(m3, 'absSlopeMin'), absMin = m3.absSlopeMin; else, absMin = 0; end
 
-% Rise/fall sigma multipliers (with fallbacks)
 if isfield(m3, 'slopeSigmaK_rise'), kRise = m3.slopeSigmaK_rise; else, kRise = 1.5; end
 if isfield(m3, 'slopeSigmaK_fall'), kFall = m3.slopeSigmaK_fall; else, kFall = 3.0; end
 if isfield(m3, 'slopeSigmaK_fallExit'), kFallExit = m3.slopeSigmaK_fallExit; else, kFallExit = 1.0; end
@@ -82,7 +51,6 @@ thrFallExit  = max(absMin, kFallExit  * sigmaS);
 thrRiseSlow  = max(absMin, kRiseSlow  * sigmaS);
 thrRiseFast  = max(absMin, kRiseFast  * sigmaS);
 
-% Steady band (approach B)
 if isfield(m3, 'steadyBand') && ~isempty(m3.steadyBand)
     band = m3.steadyBand;
     bandLo = max(band(1), -thrFall);
@@ -102,56 +70,33 @@ bad = ~isfinite(x) | ~isfinite(slopePerMin);
 modeId = ones(n, 1);   % default steady
 
 if strcmpi(method, 'band')
-    % Approach B: explicit steady corridor, sign decides outside
     modeId(slopePerMin > bandHi) = 2;   % rise
     modeId(slopePerMin < bandLo) = 3;   % fall
 else
-    % Approach A: hysteresis state machine
     modeId = assignHysteresis(slopePerMin, bad, thrRiseSlow, thrRiseFast, thrFall, thrFallExit);
 end
 
 modeId(bad) = 0;
-if ~isempty(m3.levelMin)
+if isfield(m3, 'levelMin') && ~isempty(m3.levelMin)
     modeId(x < m3.levelMin) = 0;
 end
 
 %% --- Morphological cleanup ---
-modeId = closeShortGaps(modeId, m3.closeGap);
 modeId = mergeShortRuns(modeId, m3.minRun);
 modeId(bad) = 0;   % invalid observations stay invalid
 
 %% --- Source Excel row numbers (1-based, including header offset) ---
-% cfg.startSample is the first numeric data row in the Excel sheet.
-% Observation i (1-based within retained data) corresponds to Excel row
-% cfg.startSample + i - 1.
 sourceRow = (cfg.startSample + (0:n-1)).';
 
-% --- Trim mode boundaries to remove transition artifacts ---
-trimK = 3;  % число точек для удаления с каждой границы (настройте: 2-5)
+%% --- Gentle boundary trimming (preserves natural mode variance) ---
+if isfield(m3, 'trimEdges') && ~isempty(m3.trimEdges)
+    trimK = m3.trimEdges;
+else
+    trimK = 3;
+end
 
 if trimK > 0
-    modeIdTrim = modeId;  % копия для модификации
-    
-    % Находим границы режимов
-    d = [true; diff(modeId) ~= 0];
-    rs = find(d);  % начала участков
-    re = [rs(2:end)-1; n];  % концы участков
-    
-    for i = 1:numel(rs)
-        if modeId(rs(i)) == 0  % пропускаем invalid
-            continue;
-        end
-        segLen = re(i) - rs(i) + 1;
-        if segLen > 2*trimK  % защита от слишком коротких участков
-            % Помечаем граничные точки как invalid (0)
-            modeIdTrim(rs(i):rs(i)+trimK-1) = 0;
-            modeIdTrim(re(i)-trimK+1:re(i)) = 0;
-        end
-    end
-    
-    % Обновляем modeId
-    modeId = modeIdTrim;
-    
+    modeId = trimModeBoundaries(modeId, trimK);
     fprintf('Boundary trimming: removed %d samples from each mode edge.\n', trimK);
 end
 
@@ -219,7 +164,7 @@ modeInfo.smoothWin = m3.smoothWin;
 modeInfo.derivWin = m3.derivWin;
 modeInfo.summary = summary;
 modeInfo.Tmode = Tmode;
-modeInfo.sourceRow = sourceRow;   % n x 1, original Excel row per observation
+modeInfo.sourceRow = sourceRow;
 
 %% --- Report ---
 fprintf('\n=== Stage 4: three-mode segmentation of %s (method = %s) ===\n', lvlName, method);
@@ -242,25 +187,25 @@ fprintf('Invalid/unknown samples: %d (%.1f%%).\n', nnz(modeId == 0), 100 * nnz(m
 if ~isfolder(cfg.resultsDir)
     mkdir(cfg.resultsDir);
 end
-writetable(summary, fullfile(cfg.resultsDir, 'mode_summary.csv'));
-
-% Save per-mode tables as separate CSV files (all 13 columns + modeId + slopePerMin + sourceRow)
-for m = 1:numel(ids)
-    if ~isempty(Tmode{m})
-        fname = sprintf('mode_%d_%s.csv', ids(m), names{m});
-        writetable(Tmode{m}, fullfile(cfg.resultsDir, fname));
+try
+    writetable(summary, fullfile(cfg.resultsDir, 'mode_summary.csv'));
+    for m = 1:numel(ids)
+        if ~isempty(Tmode{m})
+            fname = sprintf('mode_%d_%s.csv', ids(m), names{m});
+            writetable(Tmode{m}, fullfile(cfg.resultsDir, fname));
+        end
     end
+    S.modeId = modeId;
+    S.modeInfo = modeInfo;
+    S.cacheVersion = cfg.cacheVersion;
+    save(fullfile(cfg.resultsDir, 'stage_04.mat'), '-struct', 'S');
+    save(fullfile(cfg.resultsDir, 'mode_tables.mat'), 'Tmode', 'names', 'ids', 'modeId', 'slopePerMin', 'sourceRow');
+catch ME
+    warning('s04:SaveError', 'Failed to save Stage 4 results: %s', ME.message);
 end
 
-S.modeId = modeId;
-S.modeInfo = modeInfo;
-S.cacheVersion = cfg.cacheVersion;
-save(fullfile(cfg.resultsDir, 'stage_04.mat'), '-struct', 'S');
-
-save(fullfile(cfg.resultsDir, 'mode_tables.mat'), 'Tmode', 'names', 'ids', 'modeId', 'slopePerMin', 'sourceRow');
-
-%% --- Visualization: level vs observation index, colored by mode ---
-colors = [0.15 0.60 0.15; 0.85 0.10 0.10; 0.10 0.35 0.85]; % steady, rise, fall
+%% --- Visualization ---
+colors = [0.15 0.60 0.15; 0.85 0.10 0.10; 0.10 0.35 0.85];
 marks = {'o', '^', 'v'};
 
 fig = figure('Visible', 'off', 'Color', 'w');
@@ -311,24 +256,18 @@ ylabel('Slope, level units per minute');
 grid on;
 legend('show', 'Location', 'best');
 
-exportgraphics(fig, fullfile(cfg.resultsDir, 'fig04_mode_mask.png'), 'Resolution', 150);
-savefig(fig, fullfile(cfg.resultsDir, 'fig04_mode_mask.fig'));
+try
+    save_plot_files(fig, cfg.resultsDir, 'fig04_mode_mask');
+catch ME
+    warning('s04:PlotSaveError', 'Failed to save Stage 4 figure: %s', ME.message);
+end
 close(fig);
 end
 
 function modeId = assignHysteresis(s, bad, thrRiseSlow, thrRiseFast, thrFall, thrFallExit)
-% ASSIGNHYSTERESIS Label modes with enter/exit thresholds and fast-run hold.
-%   State machine per sample:
-%     steady -> rise  when s > thrRiseSlow
-%     steady -> fall  when s < -thrFall
-%     rise   -> steady when s < thrRiseSlow (hysteresis: slow threshold)
-%     fall   -> steady when s > -thrFallExit
-%   Additionally, any sample with s > thrRiseFast inside a rise run keeps
-%   the surrounding slow samples of the same run labelled rise (prevents
-%   splitting a refill into steady pieces when the pump changes speed).
 n = numel(s);
 modeId = ones(n, 1);
-state = 1; % start steady
+state = 1;
 for i = 1:n
     if bad(i)
         state = 1;
@@ -336,17 +275,17 @@ for i = 1:n
         continue;
     end
     switch state
-        case 1 % steady
+        case 1
             if s(i) > thrRiseSlow
                 state = 2;
             elseif s(i) < -thrFall
                 state = 3;
             end
-        case 2 % rise
+        case 2
             if s(i) < thrRiseSlow
                 state = 1;
             end
-        case 3 % fall
+        case 3
             if s(i) > -thrFallExit
                 state = 1;
             end
@@ -354,9 +293,6 @@ for i = 1:n
     modeId(i) = state;
 end
 
-% Fast-run hold: within each rise run, samples above thrRiseFast are kept;
-% neighbours of the same run that dipped below thrRiseSlow are pulled back
-% into rise if the run contains at least one fast sample.
 d = [true; diff(modeId) ~= 0];
 rs = find(d);
 re = [rs(2:end) - 1; n];
@@ -366,35 +302,12 @@ for r = 1:numel(rs)
     end
     seg = rs(r):re(r);
     if any(s(seg) > thrRiseFast)
-        % extend rise over internal slow dips
         modeId(seg) = 2;
     end
 end
 end
 
-function modeId = closeShortGaps(modeId, maxGap)
-% CLOSHORTGAPS Bridge short gaps between two runs of the same non-zero mode.
-if maxGap < 1
-    return;
-end
-n = numel(modeId);
-d = [true; diff(modeId) ~= 0];
-rs = find(d);
-re = [rs(2:end) - 1; n];
-for i = 1:numel(rs) - 1
-    gapLen = rs(i + 1) - re(i) - 1;
-    if gapLen >= 1 && gapLen <= maxGap
-        mPrev = modeId(rs(i));
-        mNext = modeId(rs(i + 1));
-        if mPrev ~= 0 && mPrev == mNext
-            modeId(re(i) + 1:rs(i + 1) - 1) = mPrev;
-        end
-    end
-end
-end
-
 function modeId = mergeShortRuns(modeId, minRun)
-% MERGESHORTRUNS Relabel runs shorter than minRun into the neighbouring mode.
 if minRun < 2
     return;
 end
@@ -428,7 +341,5 @@ for i = 1:nRuns
     elseif nextMode ~= 0 && prevMode == 0
         modeId(rs(i):re(i)) = nextMode;
     end
-    % If the neighbours are different non-zero modes, the short run is kept:
-    % it likely marks a genuine fast transition.
 end
 end

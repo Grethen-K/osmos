@@ -1,9 +1,11 @@
-function split = s07_time_split(X_norm, idxMode, cfg, modeLabel)
+function split = s07_time_split(X_norm, idxMode, cfg, modeLabel, qualityValid)
 % S07_TIME_SPLIT Chronological two-block split inside one operating mode.
 %   cfg.splitRatio = [trainAndValidationFraction, testFraction].
 %
 %   split.idxTrain / idxTest       - LOCAL positions (1..n) into X_norm/Z.
 %   split.idxTrainGlobal / idxTestGlobal - GLOBAL source row indices.
+%   qualityValid                   - optional mask; false rows are excluded
+%                                    from train and test before fitting/scoring.
 
 if nargin < 4 || isempty(modeLabel)
     modeLabel = 'mode';
@@ -17,7 +19,15 @@ end
 if any(diff(idxMode) <= 0)
     error('s07:IdxOrder', 'idxMode must be strictly increasing.');
 end
-completeRows = all(isfinite(X_norm), 2);
+if nargin < 5 || isempty(qualityValid)
+    qualityValid = true(n, 1);
+elseif ~islogical(qualityValid) || numel(qualityValid) ~= n
+    error('s07:QualityMaskSize', ...
+        'qualityValid must be a logical vector matching the X_norm rows.');
+else
+    qualityValid = qualityValid(:);
+end
+completeRows = all(isfinite(X_norm), 2) & qualityValid;
 
 r = cfg.splitRatio(:).';
 if numel(r) ~= 2 || any(~isfinite(r)) || any(r <= 0) || abs(sum(r) - 1) > 1e-10
@@ -43,6 +53,8 @@ split.nTrain = numel(split.idxTrain);
 split.nTest = numel(split.idxTest);
 split.nTimeTrain = numel(rangeTrain);
 split.nTimeTest = numel(rangeTest);
+split.nQualityExcludedTrain = nnz(~qualityValid(rangeTrain));
+split.nQualityExcludedTest = nnz(~qualityValid(rangeTest));
 split.ratio = [split.nTimeTrain split.nTimeTest] / n;
 split.blockTrain = [1 trainEnd];
 split.blockTest = [trainEnd + 1 n];
@@ -70,6 +82,8 @@ fprintf('Mode time blocks: train %d, test %d raw samples.\n', ...
     split.nTimeTrain, split.nTimeTest);
 fprintf('Mode complete samples: train=%d, test=%d.\n', ...
     split.nTrain, split.nTest);
+fprintf('Excluded flagged PCA rows (implausible/spike): train=%d, test=%d.\n', ...
+    split.nQualityExcludedTrain, split.nQualityExcludedTest);
 
 if ~isfolder(cfg.resultsDir)
     mkdir(cfg.resultsDir);
@@ -87,9 +101,7 @@ xlabel('Source observation index (15 s sampling)');
 ylabel('First normalized feature');
 grid on;
 legend({'All mode observations', 'Train', 'Test'}, 'Location', 'best');
-exportgraphics(fig, fullfile(cfg.resultsDir, sprintf('fig07_time_split_%s.png', modeLabel)), ...
-    'Resolution', 150);
-savefig(fig, fullfile(cfg.resultsDir, sprintf('fig07_time_split_%s.fig', modeLabel)));
+save_plot_files(fig, cfg.resultsDir, sprintf('fig07_time_split_%s', modeLabel));
 close(fig);
 
 S.split = split;

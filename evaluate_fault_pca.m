@@ -287,8 +287,7 @@ for k = 1:numel(sel)
     title('Q (SPE)'); xlabel(xLabel); ylabel('Q');
     if shortScenario, xline(plateauStart, ':k', 'Plateau'); end
     xlim([plotX(1) plotX(end)]);
-    exportgraphics(fig, fullfile(resultsDir, sprintf('fig_%s_T2Q.png', fName)), ...
-                   'Resolution', 150);
+    save_plot_files(fig, resultsDir, sprintf('fig_%s_T2Q', fName));
 
     fig2 = figure('Name', [char(fName) ' contributions'], ...
                   'NumberTitle', 'off', 'Position', [120 120 860 420]);
@@ -299,8 +298,7 @@ for k = 1:numel(sel)
     title(sprintf('%s: mean channel contributions, segment %d:%d', ...
           fName, segRows(1), segRows(end)));
     grid on;
-    exportgraphics(fig2, fullfile(resultsDir, sprintf('fig_%s_contrib.png', fName)), ...
-                   'Resolution', 150);
+    save_plot_files(fig2, resultsDir, sprintf('fig_%s_contrib', fName));
 
     % --- accumulate summary ---
     summary = [summary; table( ...

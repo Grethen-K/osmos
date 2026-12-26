@@ -75,7 +75,10 @@ cfg.mode3.absSlopeMin          = 0.5;   % absolute floor, level units per minute
 % Example: steady = slopes in [-0.3, +0.3] units/min; outside -> fall/rise by sign.
 cfg.mode3.steadyBand     = [-0.3 0.3];  % [sMin, sMax], level units per minute
 
-cfg.mode3.minRun         = ceil(2 * 60 / cfg.dt); % shortest segment kept, samples (2 min)
+cfg.mode3.trimEdges = 7;         % обрезка 7 точек (105 сек) с каждого края режима
+cfg.mode3.steadyGuardRatio = 0.65; % отсечение пограничного дрейфа внутри steady
+
+cfg.mode3.minRun         = ceil(3 * 60 / cfg.dt); % shortest segment kept, samples (3 min)
 cfg.mode3.closeGap       = 2;                     % bridge short gaps inside one mode, samples
 cfg.mode3.levelMin       = [];                    % optional physical floor; [] disables
 cfg.mode3.minModeSamples = 100;                   % skip PCA for a mode with fewer rows

@@ -19,6 +19,18 @@ cfg.resultsDir = fullfile(projectRoot, cfg.resultsDir);
 if ~isfolder(cfg.resultsDir)
     mkdir(cfg.resultsDir);
 end
+% Проверка прав на запись
+testFile = fullfile(cfg.resultsDir, 'test_write.tmp');
+try
+    fid = fopen(testFile, 'w');
+    fclose(fid);
+    delete(testFile);
+catch
+    error('No write permission to results directory: %s', cfg.resultsDir);
+end
+if ~isfolder(cfg.resultsDir)
+    mkdir(cfg.resultsDir);
+end
 
 %% Parse the -r option
 requested = 'all';
@@ -69,7 +81,10 @@ for im = 1:numel(runModes)
 
     [X_pca, featInfo] = s05_feature_matrix(Tm, idxMode, cfg, label);
     [X_norm, normInfo] = s06_tech_normalization(X_pca, Tm, idxMode, cfg, label);
-    split = s07_time_split(X_norm, idxMode, cfg, label);
+    modeFlags = F(idxMode, cfg.pcaCols);
+    % Exclude implausible/spike flags; frozen readings remain eligible.
+    qualityValid = ~any(modeFlags == 1 | modeFlags == 2, 2);
+    split = s07_time_split(X_norm, idxMode, cfg, label, qualityValid);
     [Ztrain, Ztest, scaleParams] = s08_standardization(X_norm, split, cfg, label);
     model = s09_pca_model(Ztrain, Ztest, scaleParams, cfg, label);
     thr = s10_thresholds(model, cfg, label);
@@ -86,6 +101,42 @@ end
 %% Aggregate
 summary.modeInfo = modeInfo;
 summary.results = results;
+
+%% --- Диагностика выбросов в test ---
+for im = 1:numel(results)
+    if results(im).skipped, continue; end
+    m = runModes(im);
+    label = results(im).label;
+    
+    T2 = results(im).model.statTest.T2;
+    Q = results(im).model.statTest.Q;
+    thr_T2 = results(im).thr.T2;
+    thr_Q = results(im).thr.Q;
+    
+    % Находим превышения
+    excT2 = find(T2 > thr_T2);
+    excQ = find(Q > thr_Q);
+    
+    if ~isempty(excT2) || ~isempty(excQ)
+        fprintf('\n=== Диагностика режима %s ===\n', label);
+        fprintf('Превышения T2: %d точек\n', numel(excT2));
+        fprintf('Превышения Q: %d точек\n', numel(excQ));
+        
+        % Показываем контекст вокруг первых 5 превышений
+        for j = 1:min(5, numel(excT2))
+            idx = excT2(j);
+            fprintf('\nT2 превышение #%d, test idx=%d:\n', j, idx);
+            fprintf('  T2 = %.2f (UCL=%.2f)\n', T2(idx), thr_T2);
+            if idx > 1
+                fprintf('  Предыдущая точка: T2=%.2f\n', T2(idx-1));
+            end
+            if idx < numel(T2)
+                fprintf('  Следующая точка: T2=%.2f\n', T2(idx+1));
+            end
+        end
+    end
+end
+
 save(fullfile(cfg.resultsDir, 'modes_summary.mat'), 'summary', 'modeId', 'cfg');
 
 fprintf('\nPipeline complete. Raw samples retained: %d.\n', height(Tm));

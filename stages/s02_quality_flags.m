@@ -38,8 +38,7 @@ for j = 1:numel(cols)
     hold off;
 end
 sgtitle('Stage 2: raw measurements and quality flags');
-exportgraphics(fig, fullfile(cfg.resultsDir, 'stage_02_flags.png'), 'Resolution', 150);
-savefig(fig, fullfile(cfg.resultsDir, 'stage_02_flags.fig'));
+save_plot_files(fig, cfg.resultsDir, 'stage_02_flags');
 close(fig);
 
 cacheVersion = cfg.cacheVersion;

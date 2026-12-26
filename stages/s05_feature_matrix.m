@@ -35,8 +35,7 @@ if isfield(cfg, 'dpOrderConfirmed') && cfg.dpOrderConfirmed
     fprintf('Stage 5 [%s]: added %d pressure-difference features.\n', ...
         modeLabel, size(dP, 2));
 else
-    warning('s05:dpSkipped', ...
-        'Pressure differences were not added; confirm the P&ID sensor order first.');
+    fprintf('Stage 5 [%s]: pressure differences disabled pending P&ID confirmation.\n', modeLabel);
 end
 
 featInfo.modeLabel = modeLabel;

@@ -24,9 +24,7 @@ normInfo.modeLabel   = modeLabel;
 %% --- Есть ли температурный канал? ---
 if isempty(cfg.tempCol) || ~ismember(cfg.colNames{cfg.tempCol}, Tm.Properties.VariableNames)
     normInfo.skipReason = 'Температурный канал отсутствует в cfg/data';
-    warning('s06:noTemp', ...
-        ['Этап 6 [%s] пропущен: канал температуры не задан (cfg.tempCol) ', ...
-         'или отсутствует в данных.'], modeLabel);
+    fprintf('Stage 6 [%s]: temperature compensation skipped (no temperature channel).\n', modeLabel);
     S.X_norm = X_norm;  S.normInfo = normInfo;  S.cacheVersion = cfg.cacheVersion;
     save(fullfile(cfg.resultsDir, sprintf('stage_06_%s.mat', modeLabel)), '-struct', 'S');
     return;

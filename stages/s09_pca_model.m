@@ -9,6 +9,7 @@ end
 
 varExplained = getCfg(cfg, 'pca.varExplained', 0.95);
 recTol = getCfg(cfg, 'pca.recTol', 0.02);
+spikeWin = getCfg(cfg, 'pca.spikeMedianWin', 5); % подавляет 1-2 точечные спайки
 
 %% Select complete observations
 okTr = all(isfinite(Ztrain), 2);
@@ -63,7 +64,7 @@ if isempty(kVar)
     kVar = p;
 end
 
-% Reconstruction diagnostic on TRAIN (было на validation)
+% Reconstruction diagnostic on TRAIN
 XtrCentered = Xtr - muPca;
 recErr = nan(p, 1);
 for kTest = 1:p
@@ -76,18 +77,23 @@ eps0 = 1e-12;
 kRec = find(recErr <= minErr * (1 + recTol) + eps0, 1, 'first');
 
 %% Select components
-k = min(max(kKaiser, kVar), p);
-if k == p
-    warning('s09:FullRankModel', ...
-        ['Selected PCA model uses all numerical components. ', ...
-         'Residual Q may be uninformative.']);
+% Kaiser is the model selection rule. The variance target is diagnostic:
+% requiring both can leave only one residual direction for Q monitoring.
+% Keep at least one nonzero residual direction when possible.
+if p < 2
+    error('s09:NoResidualSpace', 'At least two nonzero PCA directions are required for Q.');
+end
+k = min(max(kKaiser, 1), p - 1);
+
+if k < kVar
+    fprintf('PCA: Kaiser retains %d components; variance target requires %d.\n', k, kVar);
 end
 
 P = coeff(:, 1:k);
 lambda = latent(1:k);
 
 model.modeLabel = modeLabel;
-model.nTrain = size(Xtr, 1);  % Complete observations used to fit PCA
+model.nTrain = size(Xtr, 1);
 model.P = P;
 model.k = k;
 model.p = pFeatures;
@@ -100,10 +106,12 @@ model.recErrTrain = recErr;
 model.kKaiser = kKaiser;
 model.kVar = kVar;
 model.kRec = kRec;
+model.selectionMethod = 'Kaiser';
+model.spikeMedianWin = spikeWin;
 
 %% Calculate statistics with this mode's own model
-model.statTrain = calcStats(Ztrain, P, lambda, muPca);
-model.statTest = calcStats(Ztest, P, lambda, muPca);
+model.statTrain = calcStats(Ztrain, P, lambda, muPca, spikeWin);
+model.statTest  = calcStats(Ztest,  P, lambda, muPca, spikeWin);
 
 fprintf('\n=== Stage 9 [%s]: PCA model ===\n', modeLabel);
 fprintf(['p=%d, k=%d (Kaiser=%d, variance=%d, reconstruction diagnostic=%d), ', ...
@@ -111,18 +119,30 @@ fprintf(['p=%d, k=%d (Kaiser=%d, variance=%d, reconstruction diagnostic=%d), ', 
 fprintf('SVD check: max eigenvalue difference = %.2e.\n', model.svdCheck.maxDiffLatent);
 fprintf('Training reconstruction error at selected k: %.6g.\n', recErr(k));
 
-S.model = model;
-S.cacheVersion = cfg.cacheVersion;
-save(fullfile(cfg.resultsDir, sprintf('stage_09_%s.mat', modeLabel)), '-struct', 'S');
+try
+    S.model = model;
+    S.cacheVersion = cfg.cacheVersion;
+    save(fullfile(cfg.resultsDir, sprintf('stage_09_%s.mat', modeLabel)), '-struct', 'S');
+catch ME
+    warning('s09:SaveError', 'Failed to save Stage 9 [%s]: %s', modeLabel, ME.message);
+end
 end
 
-function st = calcStats(Z, P, lambda, muPca)
+function st = calcStats(Z, P, lambda, muPca, spikeWin)
 % Calculate Hotelling T2 and residual Q using the training center.
 Zc = Z - muPca;
 T = Zc * P;
 R = Zc - T * P.';
-% Hotelling T2 is the sum of squared scores divided by their eigenvalues.
-% Fisher's F distribution is used for the control limit in stage 10.
+
 st.T2 = sum(T.^2 ./ lambda.', 2);
-st.Q = sum(R.^2, 2);  % SPE, sum of squared reconstruction residuals
+st.Q  = sum(R.^2, 2);
+
+% Spike-suppressed statistics (removes isolated 1-2 sample glitches)
+if spikeWin >= 3
+    st.T2_clean = movmedian(st.T2, spikeWin, 'omitnan');
+    st.Q_clean  = movmedian(st.Q,  spikeWin, 'omitnan');
+else
+    st.T2_clean = st.T2;
+    st.Q_clean  = st.Q;
+end
 end
