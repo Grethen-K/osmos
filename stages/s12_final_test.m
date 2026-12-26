@@ -227,23 +227,25 @@ tiledlayout(2, 1);
 
 nexttile;
 plot(model.statTest.T2, 'b', 'LineWidth', 0.8); hold on;
-yline(thr.T2, '--r', 'UCL_{T2}');
+yline(thr.T2, '--r', 'UCL T^2', 'LineWidth', 1.5);
 alarmPlotPositions = validPositions(alarm);
 if ~isempty(alarmPlotPositions)
     plot(alarmPlotPositions, model.statTest.T2(alarmPlotPositions), ...
         'rv', 'MarkerFaceColor', 'r');
 end
+include_control_limit(gca, thr.T2);
 title(sprintf('Test [%s]: Hotelling T^2  (healthy)', modeLabel), ...
     'Interpreter', 'none');
 ylabel('T^2'); grid on;
 
 nexttile;
 plot(model.statTest.Q, 'b', 'LineWidth', 0.8); hold on;
-yline(thr.Q, '--r', 'UCL_Q');
+yline(thr.Q, '--r', 'UCL Q', 'LineWidth', 1.5);
 if ~isempty(alarmPlotPositions)
     plot(alarmPlotPositions, model.statTest.Q(alarmPlotPositions), ...
         'rv', 'MarkerFaceColor', 'r');
 end
+include_control_limit(gca, thr.Q);
 title(sprintf('Test [%s]: residual Q (SPE)  (healthy)', modeLabel), ...
     'Interpreter', 'none');
 xlabel('Complete test observation index');

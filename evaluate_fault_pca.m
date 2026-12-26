@@ -2,8 +2,10 @@ function summary = evaluate_fault_pca(faultKey)
 %EVALUATE_FAULT_PCA  Detect and localise a synthetic fault with the mode-specific PCA model.
 %
 %   summary = evaluate_fault_pca()            % both faults
-%   summary = evaluate_fault_pca(1)           % membrane fouling
-%   summary = evaluate_fault_pca(2)           % low feed
+%   summary = evaluate_fault_pca(1)           % membrane, rise
+%   summary = evaluate_fault_pca(2)           % low feed, rise
+%   summary = evaluate_fault_pca(3)           % membrane, fall
+%   summary = evaluate_fault_pca(4)           % low feed, fall
 %   summary = evaluate_fault_pca('membrane')
 %   summary = evaluate_fault_pca('low_feed')
 %
@@ -43,10 +45,13 @@ sourceFile = fullfile(dataDir, cfg.dataFile);
 
 % Catalogue of fault copies
 faultCatalog = struct( ...
-    'key',   {1, 2}, ...
-    'name',  {"fault1_membrane", "fault2_low_feed"}, ...
+    'key',   {1, 2, 3, 4}, ...
+    'name',  {"fault1_membrane", "fault2_low_feed", ...
+              "fault1_membrane_fall", "fault2_low_feed_fall"}, ...
     'file',  {fullfile(dataDir, '1-5000_fault1_membrane.xlsx'), ...
-              fullfile(dataDir, '1-5000_fault2_low_feed.xlsx')});
+              fullfile(dataDir, '1-5000_fault2_low_feed.xlsx'), ...
+              fullfile(dataDir, '1-5000_fault1_membrane_fall.xlsx'), ...
+              fullfile(dataDir, '1-5000_fault2_low_feed_fall.xlsx')});
 
 if nargin < 1 || isempty(faultKey)
     sel = 1:numel(faultCatalog);
@@ -100,6 +105,15 @@ else
         'stage_04.mat not found; mode will be assumed = 3 (fall).');
 end
 
+if isempty(modeId)
+    error('FaultPca:NoModeMask', 'Run main to generate a valid mode mask.');
+end
+scenarioFile = fullfile(resultsDir, 'fault_scenarios.csv');
+if ~isfile(scenarioFile)
+    error('FaultPca:NoScenarios', 'Run make_fault_copies to generate mode-specific scenarios.');
+end
+scenarios = readtable(scenarioFile, 'TextType', 'string');
+
 %% ------------------------------------------------------------------ evaluate selected faults
 summary   = table();
 contrRows = cell(1, numel(sel));
@@ -116,62 +130,28 @@ for k = 1:numel(sel)
         continue;
     end
 
-    Xf = readmatrix(fFile, 'Sheet', cfg.sheetName);
-    shortScenario = size(Xf, 1) ~= nRows;
-    retainedRows = fullRetainedRows;
-    if shortScenario
-        metaFile = fullfile(resultsDir, 'fault_injection_report.mat');
-        if ~isfile(metaFile)
-            error('FaultPca:NoScenarioMetadata', 'Generate the short scenario with make_fault_copies first.');
-        end
-        meta = load(metaFile, 'outputRows', 'nRamp', 'nPersist');
-        if ~isfield(meta, 'outputRows') || ~isfield(meta, 'nRamp') || ...
-                ~isfield(meta, 'nPersist') || ...
-                ~isequal(size(Xf), [numel(meta.outputRows) nCols]) || ...
-                numel(meta.outputRows) ~= meta.nRamp + meta.nPersist
-            error('FaultPca:ScenarioSize', 'Short workbook does not match the scenario metadata.');
-        end
-        retainedRows = meta.outputRows(:);
-        if any(retainedRows < cfg.startSample | retainedRows > nRows) || any(diff(retainedRows) ~= 1)
-            error('FaultPca:ScenarioRows', 'Invalid source row mapping.');
-        end
-        % The short workbook contains exactly the monitored interval.
-        diffRows = retainedRows;
-        Xmonitor = Xf;
-    elseif ~isequal(size(Xf), [nRows nCols])
-        error('FaultPca:SizeMismatch', ...
-            '%s size %dx%d, expected %dx%d.', fFile, size(Xf,1), size(Xf,2), nRows, nCols);
-    else
-        delta = abs(Xf - X0) > tolDiff .* max(1, abs(X0));
-        diffRows = find(any(delta, 2));
-        Xmonitor = Xf(retainedRows, :);
+    Xmonitor = readmatrix(fFile, 'Sheet', cfg.sheetName);
+    [~, baseName, ext] = fileparts(fFile);
+    meta = scenarios(scenarios.fileName == string([baseName ext]), :);
+    if height(meta) ~= 1
+        error('FaultPca:ScenarioMetadata', 'Expected one metadata row for %s.', fFile);
     end
-    if isempty(diffRows)
-        warning('FaultPca:NoChanges', '%s identical to source; skipping.', fName);
-        continue;
+    shortScenario = true;
+    retainedRows = (meta.startRow:meta.endRow).';
+    if ~isequal(size(Xmonitor), [numel(retainedRows) nCols]) || ...
+            numel(retainedRows) ~= meta.nRamp + meta.nPersist || ...
+            any(retainedRows < cfg.startSample | retainedRows > nRows)
+        error('FaultPca:ScenarioSize', 'Workbook and metadata disagree: %s.', fFile);
     end
-    fprintf('Injected rows: %d:%d (%d pts).\n', diffRows(1), diffRows(end), numel(diffRows));
-
-    % --- operating mode of the injected window ---
-    modeHow = "modeId(mask)";
-    if ~isempty(modeId)
-        idx = diffRows - maskOffset;
-        idx = idx(idx >= 1 & idx <= numel(modeId));
-        if isempty(idx)
-            modeSel = 3;
-            modeHow = "fallback id=3";
-            warning('FaultPca:ModeFallback', ...
-                'Injected rows outside mode mask; assuming mode 3 (fall).');
-        else
-            modeSel = mode(modeId(idx));           % modal value of the segment
-        end
-    else
-        modeSel = 3;
-        modeHow = "assumed id=3";
+    idx = retainedRows - maskOffset;
+    if any(idx < 1 | idx > numel(modeId)) || any(modeId(idx) ~= meta.modeId)
+        error('FaultPca:MixedMode', 'Scenario %s crosses a mode boundary or has a stale mask.', fName);
     end
+    modeSel = meta.modeId;
+    modeHow = "verified constant source mode";
     modeLabel = modeLabelOf(modeSel, cfg);
-    fprintf('Segment mode: id = %d (%s) [%s].\n', modeSel, modeLabel, modeHow);
-
+    diffRows = retainedRows;
+    meta.nRamp = double(meta.nRamp);
     % --- load mode-specific PCA model + thresholds ---
     [pm, thr] = loadModeModel(resultsDir, modeLabel, pcaCols, X0, retainedRows);
     fprintf('Model: %d channels, k=%d PCs. Limits: T2=%.4g  Q=%.4g (%s).\n', ...
@@ -259,6 +239,7 @@ for k = 1:numel(sel)
     fig = figure('Name', char(fName), 'NumberTitle', 'off', 'Position', [80 80 940 620]);
     subplot(2,1,1);
     plot(plotX, T2f, 'Color', [0 0.45 0.74]); hold on;
+    include_control_limit(gca, limT2);
     yl = ylim;
     if ~shortScenario || any(persistentAlarm)
     ph = patch([plotX(segRet(1)) plotX(segRet(end)) plotX(segRet(end)) plotX(segRet(1))], ...
@@ -266,7 +247,7 @@ for k = 1:numel(sel)
                'FaceAlpha', 0.25, 'EdgeColor', 'none');
     uistack(ph, 'bottom');
     end
-    yline(limT2, '--r', 'UCL', 'LineWidth', 1.2);
+    yline(limT2, '--r', 'UCL T^2', 'LineWidth', 1.5);
     ylim(yl);
     title(sprintf('%s: T^2  (mode-%s PCA)', fName, modeLabel));
     xlabel(xLabel); ylabel('T^2');
@@ -275,6 +256,7 @@ for k = 1:numel(sel)
 
     subplot(2,1,2);
     plot(plotX, Qf, 'Color', [0.6 0.2 0.6]); hold on;
+    include_control_limit(gca, limQ);
     yl = ylim;
     if ~shortScenario || any(persistentAlarm)
     ph = patch([plotX(segRet(1)) plotX(segRet(end)) plotX(segRet(end)) plotX(segRet(1))], ...
@@ -351,7 +333,7 @@ if isnumeric(key)
 elseif ischar(key) || isstring(key)
     k = lower(strtrim(char(key)));
     names = lower(string({catalog.name}));
-    sel = find(contains(names, k) | contains(k, names), 1);
+    sel = find(names == string(k), 1);
     if isempty(sel)
         % also accept short aliases
         if any(strcmp(k, {'1','membrane','fouling'}))
@@ -365,7 +347,7 @@ else
 end
 if isempty(sel)
     error('FaultPca:BadKey', ...
-        'Unknown fault key. Use 1/2 or ''membrane''/''low_feed''.');
+        'Unknown fault key. Use 1/2 for rise, 3/4 for fall, or a full scenario name.');
 end
 end
 
